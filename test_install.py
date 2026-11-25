@@ -129,6 +129,7 @@ class InstallationTests(unittest.TestCase):
         self.stack.enter_context(patch.multiple(guard, BASE=self.base, POLICY=self.base/'youtube-policy.json', USAGE=self.base/'youtube-usage.json'))
         self.stack.enter_context(patch.multiple(socials, BASE=self.base, USAGE=self.base/'service-usage.json'))
         self.stack.enter_context(patch.object(install.os, 'geteuid', return_value=0))
+        self.stack.enter_context(patch.object(install, 'daemon_python', return_value='/protected/Python/bin/python3'))
         self.stack.enter_context(patch.object(install.os, 'chown'))
         self.stack.enter_context(patch.object(install.pwd, 'getpwnam', return_value=SimpleNamespace(pw_dir=str(self.home), pw_uid=os.getuid(), pw_gid=os.getgid())))
         self.stack.enter_context(patch.dict(install.os.environ, {'SUDO_USER': 'focus_test'}))
@@ -140,6 +141,9 @@ class InstallationTests(unittest.TestCase):
         install.main()
         for name in install.ROOT_FILES:
             self.assertEqual((self.base/name).read_bytes(), (SOURCE/name).read_bytes())
+        import plistlib
+        self.assertEqual(plistlib.loads(self.plist.read_bytes())['ProgramArguments'],
+                         ['/protected/Python/bin/python3', '-I', str(self.base/'focus-helper'), 'daemon'])
         self.assertEqual(guard.read_policy()['channels'], POLICY['channels'])
         self.assertEqual(guard.read_usage(), {'last_regular_opened_at': None, 'counts': {}})
         self.assertEqual(socials.read_usage(), {'schema_version': 1, 'services': {}})

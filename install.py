@@ -207,12 +207,26 @@ def interrupt_for_repair(value, now):
     return value
 
 
+def daemon_python():
+    """Keep launchd's responsible identity on Python, not an Xcode tool shim."""
+    runtime = Path(sys.executable).resolve(strict=True)
+    info = runtime.lstat()
+    if (runtime == Path('/usr/bin/python3') or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0 or info.st_mode & 0o022):
+        raise RuntimeError('Запусти установку через sudo /usr/bin/python3 -I: нужен защищённый системный Python.')
+    subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '--test-requirement',
+                    '=anchor apple and identifier "com.apple.python3"', str(runtime)],
+                   capture_output=True, check=True, timeout=10)
+    return str(runtime)
+
+
 def main(install_anki=False, stop_current_study=False):
     if os.geteuid() != 0:
         raise SystemExit('Run: sudo /usr/bin/python3 -I ' + str(SOURCE / 'install.py'))
     username = os.environ.get('SUDO_USER', '')
     if not username or username == 'root' or not re.fullmatch(r'[A-Za-z0-9_-]+', username):
         raise SystemExit('Run sudo from your regular user account.')
+    runtime = daemon_python()
     user = pwd.getpwnam(username)
     addon = anki_destination(user) if install_anki else None
     for name in ROOT_FILES + ('focus_open.py',):
@@ -315,7 +329,7 @@ def main(install_anki=False, stop_current_study=False):
                 text = hosts_block(text, name, domains)
             text = hosts_block(text, 'STUDY_WEB', study.DISTRACTION_DOMAINS)
             replace(HOSTS, text.encode(), 0o644)
-            data = {'Label': 'local.focus-open.timer', 'ProgramArguments': ['/usr/bin/python3', '-I', str(BASE / 'focus-helper'), 'daemon'],
+            data = {'Label': 'local.focus-open.timer', 'ProgramArguments': [runtime, '-I', str(BASE / 'focus-helper'), 'daemon'],
                     'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 1,
                     'StandardOutPath': '/var/log/focus-open.log', 'StandardErrorPath': '/var/log/focus-open.log'}
             replace(PLIST, plistlib.dumps(data), 0o644)
