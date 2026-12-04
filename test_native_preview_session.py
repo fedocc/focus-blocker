@@ -23,6 +23,7 @@ class PersistentPreviewTests(unittest.TestCase):
         self.threads = []
         self.calls = []
         self.responses = []
+        self.requests = []
         self.trust = patch.object(guard, 'native_peer_matches', return_value=True)
         self.trust.start()
         self.addCleanup(self.trust.stop)
@@ -44,7 +45,10 @@ class PersistentPreviewTests(unittest.TestCase):
         peer.connect(endpoint)
         def worker():
             try:
-                while peer.recv(1) == b'1':
+                while True:
+                    request = peer.recv(1)
+                    if request not in (b'1',b'2'): break
+                    self.requests.append(request)
                     value = self.responses.pop(0) if self.responses else dict(REPLY)
                     if value is None: break
                     peer.sendall(value if isinstance(value, bytes) else json.dumps(value).encode() + b'\n')
@@ -69,6 +73,18 @@ class PersistentPreviewTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'permission lost'): self.session.inspect()
             self.assertEqual(self.session.inspect()['closed'], 3)
         self.assertEqual(len(self.calls), 1)
+
+    def test_menu_recovery_uses_the_same_authenticated_connection(self):
+        with patch.object(guard, 'preview_launcher', self.launch):
+            self.session.inspect()
+            self.session.inspect(request=b'2')
+            self.session.inspect()
+        self.assertEqual(self.requests,[b'1',b'2',b'1'])
+        self.assertEqual(len(self.calls),1)
+
+    def test_unrecognized_native_operation_is_rejected_before_it_is_sent(self):
+        with self.assertRaises(ValueError): self.session.exchange(b'3')
+        self.assertEqual(self.requests,[])
 
     def test_eof_is_not_cached_success_and_retry_is_throttled(self):
         self.responses = [dict(REPLY), None]

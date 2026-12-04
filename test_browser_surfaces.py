@@ -5,7 +5,7 @@ import stat
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import focus_youtube_guard as guard
 
@@ -47,6 +47,29 @@ class BrowserSurfaceTests(unittest.TestCase):
                 patch.object(guard,'browser_processes',return_value=set()):
             self.assertEqual(guard.browser_report(),[])
             native.assert_called_once()
+
+    def test_timeout_recovery_only_sends_the_bounded_menu_recovery_command(self):
+        with patch.object(guard.os,'geteuid',return_value=0), \
+                patch.object(guard,'check_native_previews',return_value={'ok':True}) as native:
+            guard.guard_browser_surfaces(recover_menus=True)
+        self.assertEqual(native.call_args.kwargs,{'request':b'2'})
+
+    def test_menu_timeout_recovers_and_requires_a_fresh_browser_snapshot(self):
+        session=Mock()
+        session.run.side_effect=[guard.gui_script.ScriptTimeout('menu blocked event'), 'B\x1fDia\x1f2\n']
+        with patch.object(guard,'guard_browser_surfaces') as native, \
+                patch.object(guard,'browser_processes',return_value={'Dia'}), \
+                patch.object(guard,'username',return_value='owner'), \
+                patch.object(guard.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=501)), \
+                patch.object(guard,'_USER_SCRIPT_SESSIONS',{}), \
+                patch.object(guard.gui_script,'ScriptSession',return_value=session), \
+                patch.object(guard.time,'sleep'):
+            report=guard.browser_report()
+        self.assertEqual(report.errors,{})
+        self.assertEqual(report[0]['name'],'Dia')
+        self.assertEqual(report[0]['total_tabs'],2)
+        self.assertEqual(session.run.call_count,2)
+        native.assert_any_call(recover_menus=True)
 
     def test_untrusted_or_failed_inspection_cannot_return_a_healthy_report(self):
         with patch.object(guard,'guard_browser_surfaces',side_effect=RuntimeError('permission lost')), \

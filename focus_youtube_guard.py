@@ -396,6 +396,9 @@ def user_script(script):
     try:
         return session.run(script, timeout=SCRIPT_TIMEOUT)
     except gui_script.ScriptTimeout:
+        # A native menu can stall Apple Events. Dismiss that menu before the
+        # bounded retry, rather than immediately reaching the browser reset.
+        guard_browser_surfaces(recover_menus=True)
         raise BrowserScriptTimeout('Браузер не ответил за ' + str(SCRIPT_TIMEOUT) + ' секунд') from None
 
 
@@ -443,6 +446,8 @@ NATIVE_WORKER_PATHS = {
         '/Applications/Focus Preview Worker.app/Contents/MacOS/FocusWindowGuard',
     '/Applications/Focus Series Guard.app/Contents/MacOS/FocusWindowGuard':
         '/Applications/Focus Series Worker.app/Contents/MacOS/FocusWindowGuard',
+    '/Applications/Focus Browser Guard.app/Contents/MacOS/FocusBrowserGuard':
+        '/Applications/Focus Browser Worker.app/Contents/MacOS/FocusBrowserGuard',
 }
 _NATIVE_PREVIEW_SESSIONS = {}
 
@@ -478,12 +483,14 @@ class NativePreviewSession:
             self.connection.close()
         self.connection, self.pid = None, None
 
-    def exchange(self):
+    def exchange(self, request=b'1'):
+        if request not in (b'1', b'2'):
+            raise ValueError('Invalid native inspection request')
         try:
             if not native_peer_matches(self.pid, self.executable, self.cdhash):
                 raise RuntimeError('Focus Window Guard: ответ не подтверждён')
             self.connection.settimeout(SCRIPT_TIMEOUT)
-            self.connection.sendall(b'1')
+            self.connection.sendall(request)
             data = b''
             while b'\n' not in data and len(data) < 4096:
                 chunk = self.connection.recv(4096 - len(data))
@@ -500,7 +507,7 @@ class NativePreviewSession:
             self.close()
             raise RuntimeError('Focus Window Guard: проверка не выполнена') from error
 
-    def start_and_inspect(self):
+    def start_and_inspect(self, request=b'1'):
         now = time.monotonic()
         if now - self.last_start < SCRIPT_TIMEOUT:
             raise RuntimeError('Focus Window Guard: ожидание повторного запуска; проверка не выполнена')
@@ -533,11 +540,11 @@ class NativePreviewSession:
                         connection.close()
                         if time.monotonic() >= deadline:
                             raise RuntimeError('Focus Window Guard: ответ не подтверждён')
-                    return self.exchange()
+                    return self.exchange(request)
 
-    def inspect(self):
+    def inspect(self, request=b'1'):
         with self.lock:
-            value = self.exchange() if self.connection is not None else self.start_and_inspect()
+            value = self.exchange(request) if self.connection is not None else self.start_and_inspect(request)
             # A denied inspection keeps the process alive and remains a denial.
             # Missing Accessibility permission must not cause a relaunch loop.
             if value['ok'] is not True:
@@ -545,7 +552,7 @@ class NativePreviewSession:
             return value
 
 
-def check_native_previews(executable, identity_path):
+def check_native_previews(executable, identity_path, request=b'1'):
     identity_info = identity_path.lstat()
     if (not stat.S_ISREG(identity_info.st_mode) or identity_info.st_uid != 0 or
             identity_info.st_mode & 0o022 or identity_info.st_size > 4096):
@@ -571,10 +578,10 @@ def check_native_previews(executable, identity_path):
             if prior[0] == str(executable):
                 _NATIVE_PREVIEW_SESSIONS.pop(prior).close()
         session = _NATIVE_PREVIEW_SESSIONS[key] = NativePreviewSession(executable, identity['cdhash'], owner, uid)
-    return session.inspect()
+    return session.inspect() if request == b'1' else session.inspect(request=request)
 
 
-def guard_browser_surfaces():
+def guard_browser_surfaces(recover_menus=False):
     """Independent of leases: 4K's viewer is never a permitted YouTube surface."""
     marker = BASE / 'browser-surfaces-required'
     if os.geteuid() != 0 or not marker.exists():
@@ -582,9 +589,10 @@ def guard_browser_surfaces():
     info = marker.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
         raise RuntimeError('Нарушены права проверки встроенных браузеров.')
+    options = {'request': b'2'} if recover_menus else {}
     result = check_native_previews(
         Path('/Applications/Focus Browser Guard.app/Contents/MacOS/FocusBrowserGuard'),
-        BASE / 'browser-surfaces-identity.json')
+        BASE / 'browser-surfaces-identity.json', **options)
     if result.get('embedded_blocked', 0) or result.get('embedded_terminated', 0):
         record_event('embedded_blocked', 'YouTube во встроенном браузере 4K закрыт', ['4K Video Downloader+'])
 

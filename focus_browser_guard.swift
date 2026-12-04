@@ -33,18 +33,18 @@ func browserAddress(_ element: AXUIElement) -> String? {
     }
     return nil
 }
-func nativeChildren(_ root: AXUIElement, stopAtWebContent: Bool = true) -> [AXUIElement] {
+func nativeChildren(_ root: AXUIElement, stopAtWebContent: Bool = true, maxDepth: Int = 14) -> [AXUIElement] {
     var queue: [(AXUIElement, Int)] = [(root, 0)]
     var result: [AXUIElement] = []
     var index = 0
-    let deadline = ProcessInfo.processInfo.systemUptime + 0.6
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.0
     while index < queue.count && index < 450 && ProcessInfo.processInfo.systemUptime < deadline {
         let (element, depth) = queue[index]; index += 1
         result.append(element)
         let role = text(element, kAXRoleAttribute)
         let identifier = text(element, "AXIdentifier")
         if stopAtWebContent && (role == "AXWebArea" || identifier.contains("QQuickWebEngineView")) { continue }
-        if depth < 14, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
+        if depth < maxDepth, let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
             queue.append(contentsOf: children.map { ($0, depth + 1) })
         }
     }
@@ -60,7 +60,7 @@ func windowAddress(_ window: AXUIElement) -> String? {
 func press(_ element: AXUIElement) -> Bool {
     AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
 }
-func cancelYouTubeMenu() -> Int {
+func cancelYouTubeMenu(recovery: Bool = false) -> Int {
     guard let app = NSWorkspace.shared.frontmostApplication,
           app.bundleIdentifier == "company.thebrowser.dia" else { return 0 }
     let process = AXUIElementCreateApplication(app.processIdentifier)
@@ -68,7 +68,9 @@ func cancelYouTubeMenu() -> Int {
     guard let focused = attribute(process, kAXFocusedWindowAttribute),
           CFGetTypeID(focused) == AXUIElementGetTypeID() else { return 0 }
     let window = unsafeBitCast(focused, to: AXUIElement.self)
-    guard let address = windowAddress(window), isYouTube(address) else { return 0 }
+    if !recovery {
+        guard let address = windowAddress(window), isYouTube(address) else { return 0 }
+    }
     // Menus are native siblings of the web area. Never walk the page DOM.
     let menus = nativeChildren(process).filter { text($0, kAXRoleAttribute) == "AXMenu" }
     var count = 0
@@ -82,30 +84,63 @@ struct DownloaderChrome {
     var address: AXUIElement?
     var go: AXUIElement?
     var hide: AXUIElement?
+    var show: AXUIElement?
+    var nodes = 0
+}
+func buttonLabels(_ element: AXUIElement) -> [String] {
+    var values = [text(element, kAXTitleAttribute), text(element, kAXDescriptionAttribute)]
+    // Qt exposes some button labels on their immediate native static-text child.
+    if let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] {
+        for child in children where text(child, kAXRoleAttribute) == "AXStaticText" {
+            values.append(text(child, kAXValueAttribute))
+        }
+    }
+    return values
 }
 func downloaderChrome(_ window: AXUIElement) -> DownloaderChrome {
     var result = DownloaderChrome()
-    for element in nativeChildren(window) {
+    // The address and browser buttons are native window children. Keeping the
+    // search shallow avoids spending the budget in Qt's hidden page containers.
+    let elements = nativeChildren(window, maxDepth: 3)
+    result.nodes = elements.count
+    for element in elements {
         let role = text(element, kAXRoleAttribute)
         let identifier = text(element, "AXIdentifier")
-        if role == "AXTextField" && identifier.hasPrefix("Base::Application.QQuickView.") && identifier.contains("SearchBox") {
-            result.address = element
+        let description = text(element, kAXDescriptionAttribute)
+        let addressID = identifier.hasPrefix("Base::Application.QQuickView.") && identifier.contains("SearchBox")
+        let addressLabel = ["Поиск по ключевым словам", "Search for keywords", "Search by keywords"].contains(description)
+        if addressID || addressLabel {
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue {
+                result.address = element
+            }
         }
-        if role == "AXButton" && identifier.hasSuffix(".hideBrowserButton") { result.hide = element }
-        if role == "AXButton" && ["Go", "Перейти"].contains(text(element, kAXTitleAttribute)) { result.go = element }
-        if role == "AXButton" && ["Go", "Перейти"].contains(text(element, kAXDescriptionAttribute)) { result.go = element }
+        if role == "AXButton" {
+            let labels = buttonLabels(element)
+            if identifier.hasSuffix(".hideBrowserButton") || labels.contains(where: { ["Скрыть браузер", "Hide browser", "Hide Browser"].contains($0) }) { result.hide = element }
+            if identifier.hasSuffix(".showBrowserButton") || labels.contains(where: { ["Показать браузер", "Show browser", "Show Browser"].contains($0) }) { result.show = element }
+            if labels.contains(where: { ["Go", "Перейти"].contains($0) }) { result.go = element }
+        }
     }
     return result
 }
-func guardDownloader() -> (blocked: Int, terminated: Int) {
-    var blocked = 0
-    var terminated = 0
-    for app in NSRunningApplication.runningApplications(withBundleIdentifier: downloaderID) {
+func guardDownloader() -> [String: Int] {
+    var stats = ["apps":0, "windows":0, "nodes":0, "address":0, "hide":0, "show":0, "go":0, "blocked":0, "terminated":0]
+    let applications = NSWorkspace.shared.runningApplications.filter {
+        $0.bundleIdentifier == downloaderID || $0.bundleURL?.path == "/Applications/4K Video Downloader+.app"
+    }
+    stats["apps"] = applications.count
+    for app in applications {
         let process = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(process, 0.15)
         guard let windows = attribute(process, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+        stats["windows", default:0] += windows.count
         for window in windows {
             let chrome = downloaderChrome(window)
+            stats["nodes", default:0] += chrome.nodes
+            for (key, value) in [("address",chrome.address), ("hide",chrome.hide), ("show",chrome.show), ("go",chrome.go)] {
+                if value != nil { stats[key, default:0] += 1 }
+            }
             guard let field = chrome.address, let hide = chrome.hide,
                   isYouTube(text(field, kAXValueAttribute)) else { continue }
             // Replace the page before hiding it so buffered video/audio stops.
@@ -113,20 +148,20 @@ func guardDownloader() -> (blocked: Int, terminated: Int) {
             let set = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, blockedLocation as CFString)
             let navigated = set == .success && chrome.go.map { press($0) } == true
             let hidden = navigated && press(hide)
-            if hidden { blocked += 1 }
-            else if app.forceTerminate() { terminated += 1 }
+            if hidden { stats["blocked", default:0] += 1 }
+            else if app.forceTerminate() { stats["terminated", default:0] += 1 }
         }
     }
-    return (blocked, terminated)
+    return stats
 }
-func inspectBrowserWindows() -> [String: Any] {
+func inspectBrowserWindows(recovery: Bool = false) -> [String: Any] {
     guard AXIsProcessTrusted() else {
-        return ["ok": false, "error": "Включи Focus Browser Guard в Универсальном доступе macOS"]
+        return ["ok": false, "error": "Включи Focus Browser Worker в Универсальном доступе macOS"]
     }
-    let menus = cancelYouTubeMenu()
+    let menus = cancelYouTubeMenu(recovery: recovery)
     let downloader = guardDownloader()
-    return ["ok": true, "menus_closed": menus, "embedded_blocked": downloader.blocked,
-            "embedded_terminated": downloader.terminated]
+    return ["ok": true, "menus_closed": menus, "embedded_blocked": downloader["blocked"] ?? 0,
+            "embedded_terminated": downloader["terminated"] ?? 0, "downloader_chrome": downloader]
 }
 func emit(_ value: [String: Any], status: Int32 = 0) -> Never {
     let data = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
@@ -176,12 +211,12 @@ func serveInspections(_ path: String, transportTest: Bool) -> Never {
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
     source.setEventHandler {
         var request: UInt8 = 0
-        guard Darwin.read(fd, &request, 1) == 1, request == 49 else { exit(0) }
+        guard Darwin.read(fd, &request, 1) == 1, request == 49 || request == 50 else { exit(0) }
         sequence += 1
         var value: [String: Any] = autoreleasepool {
             // Test mode never reads windows and cannot return an inspection
             // response that the privileged observer would accept.
-            transportTest ? ["kind": "transport-test", "sequence": sequence, "pid": getpid()] : inspectBrowserWindows()
+            transportTest ? ["kind": "transport-test", "sequence": sequence, "pid": getpid()] : inspectBrowserWindows(recovery: request == 50)
         }
         value["schema"] = 2
         if !transportTest { value["kind"] = "inspection" }
