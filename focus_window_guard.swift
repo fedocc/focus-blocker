@@ -196,59 +196,129 @@ if CommandLine.arguments.contains("--self-test") {
 #endif
 }
 
+func inspectArcWindows() -> [String: Any] {
+    guard AXIsProcessTrusted() else { return ["ok": false, "error": "Focus Link Guard needs Accessibility permission"] }
+    var closed = 0
+    var allowed = 0
+    for app in NSRunningApplication.runningApplications(withBundleIdentifier: "company.thebrowser.Browser") {
+        let process = AXUIElementCreateApplication(app.processIdentifier)
+        guard let windows = attribute(process, kAXWindowsAttribute) as? [AXUIElement] else {
+            if app.isTerminated { continue }
+            return ["ok": false, "error": "Cannot observe Arc native windows"]
+        }
+        for window in windows {
+            guard let identifier = attribute(window, "AXIdentifier") as? String else { continue }
+            if identifier.hasPrefix("bigBrowserWindow-") {
+                for (close, content) in peekTargets(window) {
+                    if !forbiddenPeek(content) { allowed += 1; continue }
+                    let action = AXUIElementPerformAction(close, kAXPressAction as CFString)
+                    guard action == .success || action == .invalidUIElement else {
+                        return ["ok": false, "error": "Arc Peek close action failed", "code": action.rawValue]
+                    }
+                    closed += 1
+                }
+                continue
+            }
+            guard identifier.hasPrefix("littleBrowserWindow-") else { continue }
+            if !mustClose(window) { allowed += 1; continue }
+            guard let control = attribute(window, kAXCloseButtonAttribute),
+                  CFGetTypeID(control) == AXUIElementGetTypeID() else {
+                return ["ok": false, "error": "Little Arc has no native close control"]
+            }
+            let close = unsafeBitCast(control, to: AXUIElement.self)
+            let result = AXUIElementPerformAction(close, kAXPressAction as CFString)
+            guard result == .success || result == .invalidUIElement else {
+                return ["ok": false, "error": "Little Arc close action failed", "code": result.rawValue]
+            }
+            closed += 1
+        }
+        guard let remaining = attribute(process, kAXWindowsAttribute) as? [AXUIElement] else {
+            if app.isTerminated { continue }
+            return ["ok": false, "error": "Cannot verify Arc windows"]
+        }
+        for window in remaining {
+            if let identifier = attribute(window, "AXIdentifier") as? String,
+               identifier.hasPrefix("bigBrowserWindow-"),
+               peekTargets(window).contains(where: { forbiddenPeek($0.1) }) {
+                return ["ok": false, "error": "Forbidden Arc Peek is still open"]
+            }
+            if let identifier = attribute(window, "AXIdentifier") as? String,
+               identifier.hasPrefix("littleBrowserWindow-"), mustClose(window) {
+                return ["ok": false, "error": "Forbidden Little Arc preview is still open"]
+            }
+        }
+    }
+    return ["ok": true, "closed": closed, "allowed": allowed]
+}
+
+// One root-owned observer connection, one fresh inspection per request. No
+// cached success, policy updates, browser contents, or user-supplied commands.
+func serveInspections(_ path: String, transportTest: Bool) -> Never {
+    let application = NSApplication.shared
+    application.setActivationPolicy(.prohibited)
+    application.finishLaunching()
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { exit(10) }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8) + [0]
+    guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { exit(11) }
+    withUnsafeMutablePointer(to: &address.sun_path) { pointer in
+        pointer.withMemoryRebound(to: UInt8.self, capacity: bytes.count) { buffer in
+            bytes.withUnsafeBufferPointer { source in
+                _ = memcpy(buffer, source.baseAddress!, bytes.count)
+            }
+        }
+    }
+    let connected = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard connected == 0 else { exit(12) }
+    var uid: uid_t = 0
+    var gid: gid_t = 0
+    guard getpeereid(fd, &uid, &gid) == 0,
+          uid == 0 || (transportTest && uid == geteuid()) else { exit(13) }
+    var enabled: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+    var sequence = 0
+    let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+    source.setEventHandler {
+        var request: UInt8 = 0
+        guard Darwin.read(fd, &request, 1) == 1, request == 49 else { exit(0) }
+        sequence += 1
+        var value: [String: Any] = autoreleasepool {
+            // Test mode never reads windows and cannot return an inspection
+            // response that the privileged observer would accept.
+            transportTest ? ["kind": "transport-test", "sequence": sequence, "pid": getpid()] : inspectArcWindows()
+        }
+        value["schema"] = 2
+        if !transportTest { value["kind"] = "inspection" }
+        guard var data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { exit(14) }
+        data.append(10)
+        let complete = data.withUnsafeBytes { buffer -> Bool in
+            var offset = 0
+            while offset < buffer.count {
+                let sent = Darwin.write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                if sent < 0 && errno == EINTR { continue }
+                guard sent > 0 else { return false }
+                offset += sent
+            }
+            return true
+        }
+        if !complete { exit(14) }
+    }
+    source.resume()
+    withExtendedLifetime(source) { application.run() }
+    exit(0)
+}
+
+if let option = CommandLine.arguments.firstIndex(of: "--serve-socket"), option + 1 < CommandLine.arguments.count {
+    serveInspections(CommandLine.arguments[option + 1], transportTest: CommandLine.arguments.contains("--transport-self-test"))
+}
 let request = CommandLine.arguments.contains("--request-permission")
 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: request] as CFDictionary
-let trusted = AXIsProcessTrustedWithOptions(options)
-if request { emit(["trusted": trusted]) }
-guard trusted else { emit(["ok": false, "error": "Focus Link Guard needs Accessibility permission"], status: 2) }
-var closed = 0
-var allowed = 0
-for app in NSRunningApplication.runningApplications(withBundleIdentifier: "company.thebrowser.Browser") {
-    let process = AXUIElementCreateApplication(app.processIdentifier)
-    guard let windows = attribute(process, kAXWindowsAttribute) as? [AXUIElement] else {
-        if app.isTerminated { continue }
-        emit(["ok": false, "error": "Cannot observe Arc native windows"], status: 3)
-    }
-    for window in windows {
-        guard let identifier = attribute(window, "AXIdentifier") as? String else { continue }
-        if identifier.hasPrefix("bigBrowserWindow-") {
-            for (close, content) in peekTargets(window) {
-                if !forbiddenPeek(content) { allowed += 1; continue }
-                let action = AXUIElementPerformAction(close, kAXPressAction as CFString)
-                guard action == .success || action == .invalidUIElement else {
-                    emit(["ok": false, "error": "Arc Peek close action failed", "code": action.rawValue], status: 8)
-                }
-                closed += 1
-            }
-            continue
-        }
-        guard identifier.hasPrefix("littleBrowserWindow-") else { continue }
-        if !mustClose(window) { allowed += 1; continue }
-        guard let control = attribute(window, kAXCloseButtonAttribute),
-              CFGetTypeID(control) == AXUIElementGetTypeID() else {
-            emit(["ok": false, "error": "Little Arc has no native close control"], status: 4)
-        }
-        let close = unsafeBitCast(control, to: AXUIElement.self)
-        let result = AXUIElementPerformAction(close, kAXPressAction as CFString)
-        guard result == .success || result == .invalidUIElement else {
-            emit(["ok": false, "error": "Little Arc close action failed", "code": result.rawValue], status: 5)
-        }
-        closed += 1
-    }
-    guard let remaining = attribute(process, kAXWindowsAttribute) as? [AXUIElement] else {
-        if app.isTerminated { continue }
-        emit(["ok": false, "error": "Cannot verify Arc windows"], status: 6)
-    }
-    for window in remaining {
-        if let identifier = attribute(window, "AXIdentifier") as? String,
-           identifier.hasPrefix("bigBrowserWindow-"),
-           peekTargets(window).contains(where: { forbiddenPeek($0.1) }) {
-            emit(["ok": false, "error": "Forbidden Arc Peek is still open"], status: 9)
-        }
-        if let identifier = attribute(window, "AXIdentifier") as? String,
-           identifier.hasPrefix("littleBrowserWindow-"), mustClose(window) {
-            emit(["ok": false, "error": "Forbidden Little Arc preview is still open"], status: 7)
-        }
-    }
-}
-emit(["ok": true, "closed": closed, "allowed": allowed])
+if request { emit(["trusted": AXIsProcessTrustedWithOptions(options)]) }
+let result = inspectArcWindows()
+emit(result, status: result["ok"] as? Bool == true ? 0 : 2)

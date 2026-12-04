@@ -7,12 +7,15 @@ import subprocess
 import sys
 
 
-def build(destination, series=False):
+def build(destination, series=False, worker=False):
     app = Path(destination)
     if app.exists():
         raise SystemExit('Choose a new build directory; existing app was preserved')
     identifier = 'local.focus-open.series-guard' if series else 'local.focus-open.preview-guard'
     title = 'Focus Series Guard' if series else 'Focus Preview Guard'
+    if worker:
+        identifier = identifier.replace('-guard', '-worker')
+        title = title.replace(' Guard', ' Worker')
     architecture = platform.machine()
     if architecture not in ('arm64', 'x86_64'):
         raise SystemExit('Unsupported Mac architecture: ' + architecture)
@@ -25,7 +28,7 @@ def build(destination, series=False):
         'CFBundleName': title,
         'CFBundleExecutable': 'FocusWindowGuard',
         'CFBundlePackageType': 'APPL',
-        'CFBundleVersion': '2',
+        'CFBundleVersion': '3',
         'LSMinimumSystemVersion': deployment,
         'LSUIElement': True,
         'NSAccessibilityUsageDescription': 'Проверяет адреса Little Arc и Peek и закрывает только запрещённые предпросмотры.'}))

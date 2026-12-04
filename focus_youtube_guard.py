@@ -13,11 +13,13 @@ import re
 import subprocess
 import tempfile
 import time
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse, unquote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from focus_service_policy import service_for_url, day_at
 import focus_series_policy as series
+import focus_gui_script as gui_script
 
 BASE = Path('/Library/PrivilegedHelperTools/focus-open')
 POLICY = BASE / 'youtube-policy.json'
@@ -377,18 +379,24 @@ def browser_processes():
     return found
 
 
+_USER_SCRIPT_SESSIONS = {}
+_USER_SCRIPT_SESSION_LOCK = threading.Lock()
+
+
 def user_script(script):
+    guard_browser_surfaces()
     owner = username()
     uid = pwd.getpwnam(owner).pw_uid
-    command = ['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-n', '-u', owner,
-               '/usr/bin/osascript', '-e', script]
+    key = (owner, uid)
+    with _USER_SCRIPT_SESSION_LOCK:
+        session = _USER_SCRIPT_SESSIONS.get(key)
+        if session is None:
+            prefix = ['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-n', '-u', owner]
+            session = _USER_SCRIPT_SESSIONS[key] = gui_script.ScriptSession(gui_script.worker_command(prefix))
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=SCRIPT_TIMEOUT)
-    except subprocess.TimeoutExpired:
+        return session.run(script, timeout=SCRIPT_TIMEOUT)
+    except gui_script.ScriptTimeout:
         raise BrowserScriptTimeout('Браузер не ответил за ' + str(SCRIPT_TIMEOUT) + ' секунд') from None
-    if result.returncode:
-        raise RuntimeError('Нет доступа macOS к вкладкам браузера: ' + result.stderr.strip()[:400])
-    return result.stdout
 
 
 
@@ -428,68 +436,157 @@ def preview_launcher(command):
                 launcher.wait(timeout=.5)
 
 
+# Optional side-by-side upgrade paths let the owner approve the new signed
+# workers before the running protection is switched over.
+NATIVE_WORKER_PATHS = {
+    '/Applications/Focus Preview Guard.app/Contents/MacOS/FocusWindowGuard':
+        '/Applications/Focus Preview Worker.app/Contents/MacOS/FocusWindowGuard',
+    '/Applications/Focus Series Guard.app/Contents/MacOS/FocusWindowGuard':
+        '/Applications/Focus Series Worker.app/Contents/MacOS/FocusWindowGuard',
+}
+_NATIVE_PREVIEW_SESSIONS = {}
+
+
+def native_peer_matches(pid, executable, cdhash):
+    library = ctypes.CDLL('/usr/lib/libproc.dylib')
+    library.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    library.proc_pidpath.restype = ctypes.c_int
+    code_library = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    code_library.csops.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t)
+    code_library.csops.restype = ctypes.c_int
+    path_buffer = ctypes.create_string_buffer(4096)
+    code_hash = ctypes.create_string_buffer(20)
+    return (library.proc_pidpath(pid, path_buffer, len(path_buffer)) > 0 and
+            Path(os.fsdecode(path_buffer.value)) == executable and
+            code_library.csops(pid, 5, code_hash, 20) == 0 and code_hash.raw.hex() == cdhash)
+
+
+class NativePreviewSession:
+    """Keep the signed helper alive; never reuse the result of an inspection."""
+    def __init__(self, executable, cdhash, owner, uid):
+        self.executable, self.cdhash, self.owner, self.uid = executable, cdhash, owner, uid
+        self.connection = None
+        self.pid = None
+        self.last_start = -math.inf
+        self.lock = threading.Lock()
+
+    def close(self):
+        if self.connection is not None:
+            # EOF retires only this worker, without killing apps or the daemon.
+            try: self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            self.connection.close()
+        self.connection, self.pid = None, None
+
+    def exchange(self):
+        try:
+            if not native_peer_matches(self.pid, self.executable, self.cdhash):
+                raise RuntimeError('Focus Window Guard: ответ не подтверждён')
+            self.connection.settimeout(SCRIPT_TIMEOUT)
+            self.connection.sendall(b'1')
+            data = b''
+            while b'\n' not in data and len(data) < 4096:
+                chunk = self.connection.recv(4096 - len(data))
+                if not chunk: raise RuntimeError('Focus Window Guard: соединение закрыто')
+                data += chunk
+            if not data.endswith(b'\n') or data.count(b'\n') != 1:
+                raise RuntimeError('Focus Window Guard: некорректный ответ')
+            value = json.loads(data)
+            if (not isinstance(value, dict) or value.get('schema') != 2 or
+                    value.get('kind') != 'inspection' or not isinstance(value.get('ok'), bool)):
+                raise RuntimeError('Focus Window Guard: некорректный ответ')
+            return value
+        except (OSError, ValueError, RuntimeError) as error:
+            self.close()
+            raise RuntimeError('Focus Window Guard: проверка не выполнена') from error
+
+    def start_and_inspect(self):
+        now = time.monotonic()
+        if now - self.last_start < SCRIPT_TIMEOUT:
+            raise RuntimeError('Focus Window Guard: ожидание повторного запуска; проверка не выполнена')
+        self.last_start = now
+        with tempfile.TemporaryDirectory(prefix='focus-arc-', dir='/private/tmp') as directory:
+            os.chmod(directory, 0o711)
+            endpoint = str(Path(directory) / 'result.sock')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(endpoint)
+                os.chmod(endpoint, 0o622)
+                server.listen(4)
+                deadline = time.monotonic() + SCRIPT_TIMEOUT
+                command = ['/bin/launchctl', 'asuser', str(self.uid), '/usr/bin/sudo', '-n', '-u', self.owner,
+                           '/usr/bin/open', '-g', '-n', str(self.executable.parents[2]),
+                           '--args', '--serve-socket', endpoint]
+                with preview_launcher(command):
+                    while True:
+                        server.settimeout(max(.01, deadline - time.monotonic()))
+                        try: connection, _ = server.accept()
+                        except socket.timeout:
+                            raise RuntimeError('Focus Window Guard не ответил; проверка не выполнена') from None
+                        try:
+                            pid = connection.getsockopt(0, 2)  # SOL_LOCAL / LOCAL_PEERPID (kernel).
+                            if native_peer_matches(pid, self.executable, self.cdhash):
+                                self.connection, self.pid = connection, pid
+                                break
+                        except BaseException:
+                            connection.close()
+                            raise
+                        connection.close()
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError('Focus Window Guard: ответ не подтверждён')
+                    return self.exchange()
+
+    def inspect(self):
+        with self.lock:
+            value = self.exchange() if self.connection is not None else self.start_and_inspect()
+            # A denied inspection keeps the process alive and remains a denial.
+            # Missing Accessibility permission must not cause a relaunch loop.
+            if value['ok'] is not True:
+                raise RuntimeError('Focus Window Guard: ' + str(value.get('error', 'проверка не пройдена'))[:200])
+            return value
+
+
 def check_native_previews(executable, identity_path):
     identity_info = identity_path.lstat()
-    executable_info = executable.lstat()
-    if (not stat.S_ISREG(identity_info.st_mode) or identity_info.st_uid != 0 or identity_info.st_mode & 0o022 or
-            not stat.S_ISREG(executable_info.st_mode) or executable_info.st_uid != 0 or executable_info.st_mode & 0o022):
+    if (not stat.S_ISREG(identity_info.st_mode) or identity_info.st_uid != 0 or
+            identity_info.st_mode & 0o022 or identity_info.st_size > 4096):
         raise RuntimeError('Focus Window Guard: нарушены права защищённого помощника')
     identity = json.loads(identity_path.read_text())
+    alternate = identity.get('executable')
+    if alternate is not None:
+        if alternate not in (str(executable), NATIVE_WORKER_PATHS.get(str(executable))):
+            raise RuntimeError('Focus Window Guard: неожиданный путь помощника')
+        executable = Path(alternate)
+    executable_info = executable.lstat()
+    if (not stat.S_ISREG(executable_info.st_mode) or executable_info.st_uid != 0 or executable_info.st_mode & 0o022):
+        raise RuntimeError('Focus Window Guard: нарушены права защищённого помощника')
     if (not re.fullmatch(r'[a-f0-9]{40}', identity.get('cdhash', '')) or
             hashlib.sha256(executable.read_bytes()).hexdigest() != identity.get('sha256')):
         raise RuntimeError('Focus Window Guard: приложение изменено')
     owner = username()
     uid = pwd.getpwnam(owner).pw_uid
-    # LaunchServices gives the signed helper its own Accessibility identity.
-    # Authenticate responses using the kernel's Unix-socket peer PID and its
-    # root-owned executable path; writable /tmp health files could be forged.
-    with tempfile.TemporaryDirectory(prefix='focus-arc-', dir='/private/tmp') as directory:
-        os.chmod(directory, 0o711)
-        endpoint = str(Path(directory) / 'result.sock')
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-            server.bind(endpoint)
-            os.chmod(endpoint, 0o622)
-            server.listen(4)
-            deadline = time.monotonic() + SCRIPT_TIMEOUT
-            with preview_launcher(['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-n', '-u', owner,
-                            '/usr/bin/open', '-g', '-n', str(executable.parents[2]), '--args', '--result-socket', endpoint]):
-                library = ctypes.CDLL('/usr/lib/libproc.dylib')
-                library.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
-                library.proc_pidpath.restype = ctypes.c_int
-                code_library = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
-                code_library.csops.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t)
-                code_library.csops.restype = ctypes.c_int
-                while True:
-                    server.settimeout(max(.01, deadline - time.monotonic()))
-                    try:
-                        connection, _ = server.accept()
-                    except socket.timeout:
-                        raise RuntimeError('Focus Window Guard не ответил; проверь Универсальный доступ') from None
-                    with connection:
-                        peer_pid = connection.getsockopt(0, 2)  # SOL_LOCAL / LOCAL_PEERPID, from the kernel.
-                        path_buffer = ctypes.create_string_buffer(4096)
-                        length = library.proc_pidpath(peer_pid, path_buffer, len(path_buffer))
-                        code_hash = ctypes.create_string_buffer(20)
-                        signed_peer = code_library.csops(peer_pid, 5, code_hash, 20) == 0 and code_hash.raw.hex() == identity['cdhash']
-                        if not length or Path(os.fsdecode(path_buffer.value)) != executable or not signed_peer:
-                            if time.monotonic() >= deadline:
-                                raise RuntimeError('Focus Window Guard: ответ не подтверждён')
-                            continue
-                        connection.settimeout(max(.01, deadline - time.monotonic()))
-                        connection.sendall(b'1')
-                        data = b''
-                        while b'\n' not in data and len(data) < 4096:
-                            chunk = connection.recv(4096 - len(data))
-                            if not chunk:
-                                break
-                            data += chunk
-                        break
-    try:
-        value = json.loads(data)
-    except ValueError:
-        raise RuntimeError('Не удалось проверить окна Little Arc') from None
-    if value.get('ok') is not True:
-        raise RuntimeError('Focus Window Guard: ' + str(value.get('error', 'проверка не пройдена')))
+    key = (str(executable), identity['cdhash'], uid)
+    session = _NATIVE_PREVIEW_SESSIONS.get(key)
+    if session is None:
+        for prior in list(_NATIVE_PREVIEW_SESSIONS):
+            if prior[0] == str(executable):
+                _NATIVE_PREVIEW_SESSIONS.pop(prior).close()
+        session = _NATIVE_PREVIEW_SESSIONS[key] = NativePreviewSession(executable, identity['cdhash'], owner, uid)
+    return session.inspect()
+
+
+def guard_browser_surfaces():
+    """Independent of leases: 4K's viewer is never a permitted YouTube surface."""
+    marker = BASE / 'browser-surfaces-required'
+    if os.geteuid() != 0 or not marker.exists():
+        return
+    info = marker.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('Нарушены права проверки встроенных браузеров.')
+    result = check_native_previews(
+        Path('/Applications/Focus Browser Guard.app/Contents/MacOS/FocusBrowserGuard'),
+        BASE / 'browser-surfaces-identity.json')
+    if result.get('embedded_blocked', 0) or result.get('embedded_terminated', 0):
+        record_event('embedded_blocked', 'YouTube во встроенном браузере 4K закрыт', ['4K Video Downloader+'])
 
 
 def _browser_report(strict_unsupported=True, only_browser=None):
@@ -558,6 +655,8 @@ def is_controlled_url(value):
 
 
 def browser_report(strict_unsupported=True, browsers=None, tolerate_errors=False):
+    # Also run with no ordinary browser open: this policy protects 4K itself.
+    guard_browser_surfaces()
     # Give each browser its own timeout and retry budget. A slow Chrome must
     # not discard a completed Arc snapshot or cancel an authorized social timer.
     running = browser_processes()
