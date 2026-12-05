@@ -602,6 +602,42 @@ def guard_browser_surfaces(recover_menus=False):
         record_event('embedded_blocked', 'YouTube во встроенном браузере 4K закрыт', ['4K Video Downloader+'])
 
 
+def _dia_snapshot_lines(url_filter):
+    # Read each window's two properties in bulk. Iterating live tab references
+    # sends several Apple Events per tab and can exceed the watchdog in a large
+    # session. Loop only over local lists, with IDs bracketing the URL read so
+    # a tab insertion/reorder cannot pair an address with the wrong close ID.
+    return [
+        'if application "Dia" is running then',
+        'tell application "Dia"',
+        'set totalTabs to 0',
+        'set windowIds to get id of every window',
+        'repeat with windowIdRef in windowIds',
+        'set windowId to windowIdRef as text',
+        'set tabIds to get id of every tab of window id windowId',
+        'set tabUrls to get URL of every tab of window id windowId',
+        'set checkedTabIds to get id of every tab of window id windowId',
+        'if tabIds is not checkedTabIds or (count tabIds) is not (count tabUrls) then error "Dia tabs changed during inspection" number -1728',
+        'set totalTabs to totalTabs + (count tabIds)',
+        'repeat with tabIndex from 1 to count tabIds',
+        'set tabId to item tabIndex of tabIds as text',
+        'set tabUrl to item tabIndex of tabUrls as text',
+        url_filter,
+        'set reportText to reportText & "T" & sep & "Dia" & sep & windowId & sep & tabId & sep & tabUrl & linefeed',
+        'end if',
+        'end repeat',
+        'end repeat',
+        'set checkedWindowIds to get id of every window',
+        'if (count windowIds) is not (count checkedWindowIds) then error "Dia windows changed during inspection" number -1728',
+        'repeat with windowIdRef in windowIds',
+        'if checkedWindowIds does not contain (contents of windowIdRef) then error "Dia windows changed during inspection" number -1728',
+        'end repeat',
+        'set reportText to reportText & "B" & sep & "Dia" & sep & (totalTabs as text) & linefeed',
+        'end tell',
+        'end if',
+    ]
+
+
 def _browser_report(strict_unsupported=True, only_browser=None):
     running = browser_processes()
     if only_browser is not None:
@@ -615,11 +651,15 @@ def _browser_report(strict_unsupported=True, only_browser=None):
     if not running:
         return []
     lines = ['set reportText to ""', 'set sep to ASCII character 31']
+    url_filter = 'if tabUrl contains "mirabreakingbad.com" or tabUrl contains "plplayer.online" or tabUrl contains "kalarona.org" or tabUrl contains "tiktok" or tabUrl contains "musical.ly" or tabUrl contains "byteoversea.com" or tabUrl contains "ibytedtos.com" or tabUrl contains "ibyteimg.com" or tabUrl contains "youtube.com" or tabUrl contains "youtu.be" or tabUrl contains "youtube-nocookie.com" or tabUrl contains "instagram.com" or tabUrl contains "cdninstagram.com" or tabUrl contains "ig.me" or tabUrl contains "web.telegram.org" or tabUrl contains "t.me" or tabUrl contains "telegram.me" or tabUrl contains "google." or tabUrl contains "x.com" or tabUrl contains "twitter.com" or tabUrl contains "twimg.com" then'
     for name in sorted(running):
         quoted = json.dumps(name)
         kind = BROWSERS[name][1]
         if name == 'Arc':
             guard_arc_previews()
+        if name == 'Dia':
+            lines.extend(_dia_snapshot_lines(url_filter))
+            continue
         lines.extend([
             # Check outside `tell`: resolving a target inside a tell block can
             # launch a browser that exited after the process snapshot.
@@ -634,7 +674,7 @@ def _browser_report(strict_unsupported=True, only_browser=None):
             'set tabIndex to tabIndex + 1',
             'set tabUrl to (URL of t) as text',
             'set tabId to ' + ('(id of t) as text' if kind == 'id' else 'tabIndex as text'),
-            'if tabUrl contains "mirabreakingbad.com" or tabUrl contains "plplayer.online" or tabUrl contains "kalarona.org" or tabUrl contains "tiktok" or tabUrl contains "musical.ly" or tabUrl contains "byteoversea.com" or tabUrl contains "ibytedtos.com" or tabUrl contains "ibyteimg.com" or tabUrl contains "youtube.com" or tabUrl contains "youtu.be" or tabUrl contains "youtube-nocookie.com" or tabUrl contains "instagram.com" or tabUrl contains "cdninstagram.com" or tabUrl contains "ig.me" or tabUrl contains "web.telegram.org" or tabUrl contains "t.me" or tabUrl contains "telegram.me" or tabUrl contains "google." or tabUrl contains "x.com" or tabUrl contains "twitter.com" or tabUrl contains "twimg.com" then',
+            url_filter,
             'set reportText to reportText & "T" & sep & ' + quoted + ' & sep & windowId & sep & tabId & sep & tabUrl & linefeed',
             'end if',
             'end repeat',
