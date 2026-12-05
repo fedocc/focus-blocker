@@ -990,6 +990,7 @@ class RootIntegrationTests(unittest.TestCase):
         import subprocess
         code = "import importlib.machinery,importlib.util,json,sys; from pathlib import Path; "
         code += "sys.path.insert(0,"+repr(str(STAGE))+"); "
+        code += "import focus_service_policy; "  # Test source dependencies, not an older installed policy.
         code += "loader=importlib.machinery.SourceFileLoader('child_helper',"+repr(str(STAGE/'focus-helper'))+"); "
         code += "spec=importlib.util.spec_from_loader(loader.name,loader); h=importlib.util.module_from_spec(spec); loader.exec_module(h); "
         code += "print(json.dumps({'clock':h.lease_clock(),'local':h.time.monotonic()}))"

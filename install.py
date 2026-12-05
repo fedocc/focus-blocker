@@ -41,7 +41,10 @@ TELEGRAM_DOMAINS = ('web.telegram.org',) + tuple(
     for name in ('pluto', 'venus', 'aurora', 'vesta', 'flora', 'kws1', 'kws2', 'kws3', 'kws4', 'kws5')
     for suffix in ('', '-1')) + ('t.me', 'www.t.me', 'telegram.me', 'www.telegram.me')
 VKVIDEO_DOMAINS = ('vkvideo.ru', 'www.vkvideo.ru', 'm.vkvideo.ru', 'api.vkvideo.ru',
-                   'live.vkvideo.ru', 'api.live.vkvideo.ru', 'video.vk.com')
+                   'live.vkvideo.ru', 'api.live.vkvideo.ru', 'video.vk.com',
+                   'vkvideo.com', 'www.vkvideo.com', 'm.vkvideo.com', 'api.vkvideo.com')
+RUTUBE_DOMAINS = ('rutube.ru', 'www.rutube.ru', 'm.rutube.ru', 'api.rutube.ru',
+                  'studio.rutube.ru', 'player.rutube.ru', 'rutube.sport', 'www.rutube.sport')
 
 
 def hosts_block(text, name, domains):
@@ -325,7 +328,7 @@ def main(install_anki=False, stop_current_study=False):
                 study.save(interrupt_for_repair(study.read(), time.time()))
             text = HOSTS.read_text()
             text = tiktok_hosts_block(text, socials.TIKTOK_HOSTS)
-            for name, domains in (('YOUTUBE', YOUTUBE_DOMAINS), ('INSTAGRAM', INSTAGRAM_DOMAINS), ('X', socials.X_HOSTS), ('TELEGRAM', TELEGRAM_DOMAINS), ('VKVIDEO', VKVIDEO_DOMAINS)):
+            for name, domains in (('YOUTUBE', YOUTUBE_DOMAINS), ('INSTAGRAM', INSTAGRAM_DOMAINS), ('X', socials.X_HOSTS), ('TELEGRAM', TELEGRAM_DOMAINS), ('VKVIDEO', VKVIDEO_DOMAINS), ('RUTUBE', RUTUBE_DOMAINS)):
                 text = hosts_block(text, name, domains)
             text = hosts_block(text, 'STUDY_WEB', study.DISTRACTION_DOMAINS)
             replace(HOSTS, text.encode(), 0o644)

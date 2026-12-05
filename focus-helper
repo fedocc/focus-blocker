@@ -27,14 +27,8 @@ HEARTBEAT = BASE / 'heartbeat'
 PREFIX = '# TEMP_FOCUS_UNLOCK '
 SOCIAL_SERVICES = tuple(socials.DURATIONS)
 TEMPORARY_SERVICES = ('youtube',) + SOCIAL_SERVICES
-PERMANENT_BLOCKS = ('vkvideo',)
-PERMANENT_DOMAINS = {
-    'vkvideo': (
-        'vkvideo.ru', 'www.vkvideo.ru', 'm.vkvideo.ru',
-        'api.vkvideo.ru', 'live.vkvideo.ru', 'api.live.vkvideo.ru',
-        'video.vk.com',
-    ),
-}
+PERMANENT_BLOCKS = tuple(socials.PERMANENT_DOMAINS)
+PERMANENT_DOMAINS = socials.PERMANENT_DOMAINS
 
 
 _BOOT = None
@@ -150,6 +144,8 @@ def enforce_permanent_text(text):
     for service in PERMANENT_BLOCKS:
         start = '# === FOCUS_BLOCK:' + service.upper() + ' START ==='
         end = '# === FOCUS_BLOCK:' + service.upper() + ' END ==='
+        if enforced.count(start) > 1 or enforced.count(end) > 1:
+            raise RuntimeError('Duplicate permanent hosts block: ' + service)
         if start not in enforced and end not in enforced:
             if enforced and not enforced.endswith('\n'):
                 enforced += '\n'
@@ -160,6 +156,19 @@ def enforce_permanent_text(text):
             enforced += end + '\n'
         else:
             enforced = transform(enforced, service, False)
+            # Existing blocks must also acquire newly protected hostnames.
+            # Preserve all old/custom restrictions instead of replacing them.
+            a, b = enforced.index(start), enforced.index(end)
+            entries = set()
+            for line in enforced[a:b].splitlines():
+                fields = line.split('#', 1)[0].split()
+                if len(fields) >= 2:
+                    entries.update((fields[0], host) for host in fields[1:])
+            missing = ''.join(ip + ' ' + domain + '\n'
+                              for ip in ('127.0.0.1', '::1')
+                              for domain in PERMANENT_DOMAINS[service]
+                              if (ip, domain) not in entries)
+            enforced = enforced[:b] + missing + enforced[b:]
     return enforced
 
 
@@ -199,7 +208,7 @@ def read_lease():
 
 # Educational access is policy, never a lease. Only ordinary videos and social
 # windows occupy lease.json. Browser snapshots are shared across all guards.
-OBSERVED = {service: set() for service in TEMPORARY_SERVICES + ('series',)}
+OBSERVED = {service: set() for service in TEMPORARY_SERVICES + PERMANENT_BLOCKS + ('series',)}
 
 
 def observed_browser_report(**options):
@@ -498,9 +507,9 @@ def enforce_permanent_blocks():
 
 
 def remember_report(report, current):
-    for service in TEMPORARY_SERVICES:
+    for service in TEMPORARY_SERVICES + PERMANENT_BLOCKS:
         predicate = youtube.is_youtube_surface if service == 'youtube' else lambda u: socials.service_for_url(u) == service
-        OBSERVED[service] = (OBSERVED[service] & set(getattr(report, 'errors', {}))) | {t['application'] for t in youtube.targets_for(report, predicate)}
+        OBSERVED[service] = (OBSERVED.get(service, set()) & set(getattr(report, 'errors', {}))) | {t['application'] for t in youtube.targets_for(report, predicate)}
     if current:
         names = sorted(set().union(*(OBSERVED[s] for s in lease_services(current))))
         if names != current.get('observed_browsers', []):
@@ -600,9 +609,10 @@ def guard_cycle():
             youtube.record_event('preview_blocked' if preview else 'forbidden',
                                  'Видеопредпросмотр закрыт; используйте прямую ссылку YouTube' if preview else 'Посторонняя вкладка закрыта; лекции доступны постоянно',
                                  {t['application'] for t in targets})
-        for service in SOCIAL_SERVICES:
-            allowed = service in lease_services(current)
-            set_access(service, allowed)
+        for service in SOCIAL_SERVICES + PERMANENT_BLOCKS:
+            allowed = service in SOCIAL_SERVICES and service in lease_services(current)
+            if service in SOCIAL_SERVICES:
+                set_access(service, allowed)
             if not allowed:
                 targets = youtube.targets_for(report, lambda u: socials.service_for_url(u) == service)
                 if targets:
@@ -622,7 +632,7 @@ def guard_cycle():
                 current = None
             # Reset cached denied connections only in the failed browser. The
             # healthy Arc carrying Telegram is not selected for a Chrome error.
-            blocked = {'youtube'} | (set(SOCIAL_SERVICES) - lease_services(current))
+            blocked = {'youtube'} | set(PERMANENT_BLOCKS) | (set(SOCIAL_SERVICES) - lease_services(current))
             if series_closed(focus):
                 blocked.add('series')
             reset = set().union(*(OBSERVED.get(s, set()) for s in blocked)) & set(observer_errors) & set(youtube.BROWSERS)
@@ -641,7 +651,7 @@ def guard_cycle():
     except Exception as error:
         set_access('youtube', False)
         active_social = lease_services(current) & set(SOCIAL_SERVICES)
-        blocked = {'youtube'}
+        blocked = {'youtube'} | set(PERMANENT_BLOCKS)
         for service in SOCIAL_SERVICES:
             allowed = service in active_social
             set_access(service, allowed)

@@ -1,14 +1,23 @@
 """Root-owned limits for temporary social access; user state is display-only."""
 import datetime as dt
 import json
+import re
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 BASE = Path('/Library/PrivilegedHelperTools/focus-open')
 USAGE = BASE / 'service-usage.json'
 DURATIONS = {'instagram': 120, 'x': 120, 'telegram': 420, 'tiktok': 300}
 SERVICE_NAMES = {'instagram': 'Instagram', 'x': 'X', 'telegram': 'Telegram', 'tiktok': 'TikTok'}
+PERMANENT_DOMAINS = {
+    'vkvideo': ('vkvideo.ru', 'www.vkvideo.ru', 'm.vkvideo.ru', 'api.vkvideo.ru',
+                'live.vkvideo.ru', 'api.live.vkvideo.ru', 'video.vk.com',
+                'vkvideo.com', 'www.vkvideo.com', 'm.vkvideo.com', 'api.vkvideo.com'),
+    'rutube': ('rutube.ru', 'www.rutube.ru', 'm.rutube.ru', 'api.rutube.ru',
+               'studio.rutube.ru', 'player.rutube.ru',
+               'rutube.sport', 'www.rutube.sport'),
+}
 X_HOSTS = ('x.com', 'www.x.com', 'm.x.com', 'mobile.x.com', 'api.x.com',
            'twitter.com', 'www.twitter.com', 'm.twitter.com', 'mobile.twitter.com',
            'api.twitter.com', 'tweetdeck.x.com', 'tweetdeck.twitter.com',
@@ -76,7 +85,20 @@ def migrate_client_state(state):
 
 
 def service_for_url(value):
-    host = (urlparse(value).hostname or '').lower().rstrip('.')
+    parsed = urlparse(value)
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if any(host == d or host.endswith('.' + d) for d in ('rutube.ru', 'rutube.sport')):
+        return 'rutube'
+    if any(host == d or host.endswith('.' + d) for d in ('vkvideo.ru', 'vkvideo.com', 'video.vk.com')):
+        return 'vkvideo'
+    if any(host == d or host.endswith('.' + d) for d in ('vk.com', 'vkontakte.ru')):
+        # VK also opens videos inside a feed/profile modal via ?z=video… .
+        # Keep unrelated messages, profiles and photos outside this rule.
+        path = unquote(parsed.path).lower()
+        modal = parse_qs(parsed.query).get('z', [])
+        if (re.match(r'^/(?:videos?|clips?)(?:[\W\d_]|$)', path) or
+                any(re.match(r'^(?:video|clip)(?:[\W\d_]|$)', item.lower()) for item in modal)):
+            return 'vkvideo'
     if any(host == d or host.endswith('.' + d) for d in ('instagram.com', 'cdninstagram.com', 'ig.me')):
         return 'instagram'
     if any(host == d or host.endswith('.' + d) for d in ('x.com', 'twitter.com', 'twimg.com')):
