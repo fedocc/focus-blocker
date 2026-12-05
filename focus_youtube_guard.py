@@ -29,7 +29,6 @@ LAST_EVENT = BASE / 'youtube-last-event.json'
 VIDEO_ID = re.compile(r'^[A-Za-z0-9_-]{11}$')
 CHANNEL_ID = re.compile(r'^UC[A-Za-z0-9_-]{22}$')
 COOLDOWN = 6 * 60 * 60
-VIDEO_FALLBACK_SECONDS = 12 * 60
 VIDEO_BUFFER_SECONDS = 120
 FEED_SECONDS = 5 * 60
 # Keep the legacy feed timestamp so an opening before the upgrade still counts.
@@ -246,7 +245,13 @@ def make_scope(request, policy, usage, now, *, verified_seconds=None):
         raise RuntimeError('YouTube уже открывался сегодня; новое обычное видео доступно после полуночи по Москве.')
     if int(usage.get('counts', {}).get(video_id, 0)) >= 2:
         raise RuntimeError('Эта ссылка уже использована 2 раза. Повторный доступ закрыт.')
-    limit = verified_seconds if type(verified_seconds) is int and 1 <= verified_seconds <= COOLDOWN else VIDEO_FALLBACK_SECONDS
+    # Refuse before reserving the daily slot rather than silently replacing an
+    # unknown duration with a short session. Only root-fetched metadata counts;
+    # duration fields in the caller's request cannot authorize any access.
+    if type(verified_seconds) is not int or not 1 <= verified_seconds <= COOLDOWN:
+        raise RuntimeError('Не удалось подтвердить длительность видео на YouTube. '
+                           'Сеанс не запущен, попытка не использована. Повтори команду позже.')
+    limit = verified_seconds
     seconds = request.get('seconds', limit)
     if isinstance(seconds, bool) or not isinstance(seconds, int) or not 1 <= seconds <= COOLDOWN:
         raise ValueError('Invalid YouTube session duration')

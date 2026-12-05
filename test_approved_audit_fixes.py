@@ -7,7 +7,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-from test_youtube_guard import guard, helper, client, POLICY, VIDEO, OTHER, ANOTHER
+from test_youtube_guard import guard, helper, client, POLICY, VIDEO, OTHER, ANOTHER, socials
 import test_youtube_guard as fixtures
 
 
@@ -29,17 +29,21 @@ class VerifiedDurationTests(unittest.TestCase):
         for html in (player_html(video=ANOTHER),player_html(status='ERROR'),player_html(seconds='0'),player_html(seconds='nan'),player_html(seconds=True),'no player data'):
             self.assertIsNone(guard.verified_video_seconds(OTHER,lambda:html))
         self.assertEqual(guard.verified_video_seconds(OTHER,lambda:player_html(seconds='50000')),21600)
-    def test_network_failure_and_bad_ids_do_not_allow_a_long_window(self):
+    def test_network_failure_and_bad_ids_do_not_allow_a_session(self):
         self.assertIsNone(guard.verified_video_seconds(OTHER,Mock(side_effect=TimeoutError())))
         fetch=Mock()
         self.assertIsNone(guard.verified_video_seconds('https://attacker.test/',fetch))
         fetch.assert_not_called()
-        scope=guard.make_scope({'video_id':OTHER,'seconds':21600,'verified_seconds':21600},POLICY,{},1000)
-        self.assertEqual(scope['seconds'],720)
+        for value in (None, True, 0, -1, 21601, '1920', float('nan')):
+            with self.subTest(verified_seconds=value), self.assertRaisesRegex(RuntimeError,'попытка не использована'):
+                guard.make_scope({'video_id':OTHER,'seconds':21600,'verified_seconds':21600},POLICY,{},1000,verified_seconds=value)
     def test_only_server_verified_duration_can_make_a_longer_window(self):
         self.assertEqual(guard.make_scope({'video_id':OTHER},POLICY,{},1000,verified_seconds=1920)['seconds'],1920)
         self.assertEqual(guard.make_scope({'video_id':OTHER,'seconds':21600},POLICY,{},1000,verified_seconds=1920)['seconds'],1920)
         self.assertEqual(guard.make_scope({'video_id':OTHER,'seconds':120},POLICY,{},1000,verified_seconds=1920)['seconds'],120)
+    def test_fifty_minute_video_receives_its_verified_length_and_buffer(self):
+        seconds=guard.verified_video_seconds(OTHER,lambda:player_html(seconds='3047'))
+        self.assertEqual(guard.make_scope({'video_id':OTHER},POLICY,{},1000,verified_seconds=seconds)['seconds'],3167)
     def test_public_metadata_uses_no_cookies_environment_proxy_or_media_download(self):
         response=Mock();response.read.return_value=player_html().encode()
         opener=Mock();opener.open.return_value.__enter__=Mock(return_value=response);opener.open.return_value.__exit__=Mock(return_value=False)
@@ -75,6 +79,19 @@ class ApprovedRootFixTests(unittest.TestCase):
         lease=helper.read_lease()
         self.assertEqual(lease['deadline']-lease['started_at'],1920)
         self.assertEqual(lease['youtube_scope']['allowed_ids'],[OTHER])
+    def test_missing_metadata_preserves_usage_hosts_and_current_lease(self):
+        for active in (False, True):
+            with self.subTest(active=active):
+                if active:
+                    self.regular()
+                guard.atomic_json(guard.USAGE, {'counts': {ANOTHER: 1}})
+                paths=(guard.USAGE, socials.USAGE, helper.STATE, helper.HOSTS)
+                before={path:path.read_bytes() if path.exists() else None for path in paths}
+                with patch.object(guard,'verified_video_seconds',return_value=None),patch.object(guard,'prepare_session') as prepare:
+                    with self.assertRaisesRegex(RuntimeError,'попытка не использована'):
+                        self.command(['lease','youtube'],{'video_id':OTHER,'seconds':21600,'verified_seconds':21600})
+                self.assertEqual({path:path.read_bytes() if path.exists() else None for path in paths},before)
+                prepare.assert_not_called()
     def test_existing_session_can_be_shortened_but_never_extended(self):
         self.regular();before=helper.STATE.read_bytes()
         with self.assertRaisesRegex(RuntimeError,'Увеличение'):

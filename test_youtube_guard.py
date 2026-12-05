@@ -83,7 +83,7 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(guard.url_allowed(scope, 'https://www.youtube.com' + path), path)
 
     def test_ordinary_session_allows_one_id_and_enforces_root_cooldown(self):
-        scope = guard.make_scope({'video_id': OTHER, 'seconds': 120}, POLICY, {}, 1000)
+        scope = guard.make_scope({'video_id': OTHER, 'seconds': 120}, POLICY, {}, 1000, verified_seconds=720)
         self.assertEqual(scope['allowed_ids'], [OTHER])
         self.assertTrue(guard.url_allowed(scope, 'https://youtu.be/' + OTHER))
         self.assertFalse(guard.url_allowed(scope, 'https://www.youtube.com/watch?v=' + ANOTHER))
@@ -122,13 +122,13 @@ class PolicyTests(unittest.TestCase):
             guard.make_scope({'saved': True, 'feed': True}, POLICY, {}, 1000)
 
     def test_permanent_study_whitelist_survives_an_ordinary_video_session(self):
-        scope = guard.make_scope({'video_id': OTHER}, POLICY, {}, 1000)
+        scope = guard.make_scope({'video_id': OTHER}, POLICY, {}, 1000, verified_seconds=720)
         self.assertTrue(guard.url_allowed(scope, 'https://www.youtube.com/watch?v=' + VIDEO))
         self.assertTrue(guard.url_allowed(scope, 'https://www.youtube.com/playlist?list=' + COURSE['id']))
         self.assertFalse(guard.url_allowed(scope, 'https://www.youtube.com/watch?v=' + ANOTHER + '&list=' + COURSE['id']))
 
     def test_caller_cannot_add_an_arbitrary_video_to_permanent_whitelist(self):
-        scope = guard.make_scope({'video_id': OTHER, 'study_ids': [ANOTHER], 'playlist_ids': ['fake']}, POLICY, {}, 1000)
+        scope = guard.make_scope({'video_id': OTHER, 'study_ids': [ANOTHER], 'playlist_ids': ['fake']}, POLICY, {}, 1000, verified_seconds=720)
         self.assertNotIn(ANOTHER, scope['study_ids'])
         self.assertNotIn('fake', scope['playlist_ids'])
 
@@ -199,7 +199,7 @@ class TemporaryFullYouTubeTests(unittest.TestCase):
 
     def test_ordinary_cli_request_cannot_supply_root_window_metadata(self):
         request={'video_id':OTHER,'seconds':2100,'temporary_full_access':self.scope['temporary_full_access']}
-        scope=guard.make_scope(request,POLICY,{},1100)
+        scope=guard.make_scope(request,POLICY,{},1100, verified_seconds=720)
         self.assertNotIn('temporary_full_access',scope)
         self.assertFalse(guard.url_allowed(scope,'https://www.youtube.com/'))
         self.assertFalse(guard.url_allowed(scope,'https://youtu.be/'+ANOTHER))
@@ -230,7 +230,7 @@ class DailyPolicyTests(unittest.TestCase):
         tomorrow=dt.datetime(2026,10,14,0,0,tzinfo=socials.TIMEZONE).timestamp()
         usage={'last_regular_opened_at':last,'counts':{}}
         with self.assertRaisesRegex(RuntimeError,'сегодня'):guard.make_scope({'video_id':OTHER},POLICY,usage,same_day)
-        self.assertEqual(guard.make_scope({'video_id':OTHER},POLICY,usage,tomorrow)['allowed_ids'],[OTHER])
+        self.assertEqual(guard.make_scope({'video_id':OTHER},POLICY,usage,tomorrow, verified_seconds=720)['allowed_ids'],[OTHER])
 
     def test_late_evening_session_can_open_again_after_calendar_day_changes(self):
         import datetime as dt
@@ -264,7 +264,7 @@ class PreviewPolicyTests(unittest.TestCase):
         self.assertTrue(guard.is_video_preview_url(url))
         self.assertTrue(guard.is_controlled_url(url))
         self.assertFalse(guard.url_allowed(guard.study_scope(POLICY),url))
-        regular=guard.make_scope({'video_id':'koYrPMjjOJ4'},POLICY,{},time.time())
+        regular=guard.make_scope({'video_id':'koYrPMjjOJ4'},POLICY,{},time.time(), verified_seconds=720)
         self.assertFalse(guard.url_allowed(regular,url))
 
     def test_video_searches_and_viewers_are_denied_across_google_regions(self):
@@ -283,7 +283,7 @@ class PreviewPolicyTests(unittest.TestCase):
 
     def test_direct_lecture_and_single_video_rules_are_preserved(self):
         self.assertTrue(guard.url_allowed(guard.study_scope(POLICY),'https://www.youtube.com/watch?v='+VIDEO))
-        scope=guard.make_scope({'video_id':OTHER},POLICY,{},time.time())
+        scope=guard.make_scope({'video_id':OTHER},POLICY,{},time.time(), verified_seconds=720)
         self.assertTrue(guard.url_allowed(scope,'https://www.youtube.com/watch?v='+OTHER))
         self.assertFalse(guard.url_allowed(scope,'https://www.youtube.com/watch?v='+ANOTHER))
 
@@ -435,7 +435,7 @@ class RootIntegrationTests(unittest.TestCase):
         return [{'name':name, 'kind':'id', 'tabs':[{'window':'w','tab':str(i),'url':url} for i,url in enumerate(urls)], 'total_tabs':len(urls)+7}]
 
     def regular(self):
-        scope=guard.make_scope({'video_id':OTHER,'seconds':120}, POLICY,{},time.time())
+        scope=guard.make_scope({'video_id':OTHER,'seconds':120}, POLICY,{},time.time(), verified_seconds=720)
         helper.lease('youtube',120,scope)
 
     def bundle(self):
@@ -480,7 +480,7 @@ class RootIntegrationTests(unittest.TestCase):
         self.assertEqual(helper.lease_services({'service':'instagram','additional_services':['x','youtube','invalid',{},None]}),{'instagram','x'})
         self.assertEqual(helper.lease_services({'service':'instagram','additional_services':'x'}),{'instagram'})
         request={'video_id':OTHER,'additional_services':['x','instagram']}
-        scope=guard.make_scope(request,POLICY,{},time.time())
+        scope=guard.make_scope(request,POLICY,{},time.time(), verified_seconds=720)
         self.assertNotIn('additional_services',scope)
 
     def test_partial_browser_failure_preserves_both_social_permissions(self):
@@ -829,7 +829,7 @@ class RootIntegrationTests(unittest.TestCase):
     def request_video(self, *, browsing=None):
         output=io.StringIO()
         request = {browsing: True} if browsing else {'video_id': OTHER}
-        with patch.object(sys,'argv',['focus-helper','lease','youtube']),patch.object(sys,'stdin',io.StringIO(json.dumps(request))),patch.object(helper.os,'geteuid',return_value=0),contextlib.redirect_stdout(output):
+        with patch.object(guard,'verified_video_seconds',return_value=720),patch.object(sys,'argv',['focus-helper','lease','youtube']),patch.object(sys,'stdin',io.StringIO(json.dumps(request))),patch.object(helper.os,'geteuid',return_value=0),contextlib.redirect_stdout(output):
             helper.main()
         return json.loads(output.getvalue())
 
@@ -1290,7 +1290,7 @@ class ClientIntegrationTests(unittest.TestCase):
         self.open.assert_called_once()
 
     def test_ordinary_video_keeps_bound_root_grant_and_return_link(self):
-        scope=guard.make_scope({'video_id':OTHER},POLICY,{},time.time())
+        scope=guard.make_scope({'video_id':OTHER},POLICY,{},time.time(), verified_seconds=720)
         output=io.StringIO()
         with patch.object(client,'helper_json',side_effect=[{'lease':None},{},{'deadline':time.time()+720,'scope':scope}]) as rpc,patch.object(client,'get_youtube_duration_seconds',return_value=None),contextlib.redirect_stdout(output):
             client.run_youtube('https://youtu.be/'+OTHER)
