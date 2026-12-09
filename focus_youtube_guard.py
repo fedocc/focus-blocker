@@ -159,16 +159,54 @@ def study_scope(policy, playlist_id=None):
             'seconds': None, 'persistent_study': True}
 
 
-def verified_video_seconds(video_id, fetch=None):
-    """Read only public metadata, never browser cookies or a user executable."""
+def _search_video_seconds(video_id, html):
+    """Accept only YouTube's timed video renderer for the exact requested ID."""
+    durations = set()
+
+    def visit(value):
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            renderer = value.get('videoRenderer')
+            if isinstance(renderer, dict) and renderer.get('videoId') == video_id:
+                endpoint = renderer.get('navigationEndpoint', {}).get('watchEndpoint', {})
+                length = renderer.get('lengthText', {})
+                text = length.get('simpleText') if isinstance(length, dict) else None
+                if text is None and isinstance(length, dict):
+                    runs = length.get('runs', [])
+                    if isinstance(runs, list) and all(isinstance(r, dict) and isinstance(r.get('text'), str) for r in runs):
+                        text = ''.join(r['text'] for r in runs)
+                if endpoint.get('videoId') == video_id and isinstance(text, str) and re.fullmatch(r'[0-9]{1,3}:[0-5][0-9](?::[0-5][0-9])?', text):
+                    seconds = 0
+                    for part in text.split(':'):
+                        seconds = seconds * 60 + int(part)
+                    if 1 <= seconds <= 86400:
+                        durations.add(seconds)
+            for item in value.values():
+                if isinstance(item, (dict, list)):
+                    visit(item)
+
+    for match in re.finditer(r'(?:var\s+)?ytInitialData\s*=\s*', html):
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html[match.end():])
+            contents = data.get('contents', {}).get('twoColumnSearchResultsRenderer', {})
+            visit(contents.get('primaryContents', {}))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return next(iter(durations)) if len(durations) == 1 else None
+
+
+def verified_video_seconds(video_id, fetch=None, search_fetch=None):
+    """Read public watch/search metadata, never cookies or playback streams."""
     if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id):
         return None
     class NoRedirects(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             raise ValueError('Unexpected video metadata redirect')
-    def public_watch():
+    def public_page(path):
         opener = build_opener(ProxyHandler({}), NoRedirects())
-        url = 'https://www.youtube.com/watch?v=' + video_id + '&hl=en'
+        url = 'https://www.youtube.com' + path
         request = Request(url, headers={'User-Agent': 'Mozilla/5.0',
                           'Accept-Encoding': 'identity', 'Accept-Language': 'en-US'})
         maximum = 8 * 1024 * 1024
@@ -178,7 +216,7 @@ def verified_video_seconds(video_id, fetch=None):
             raise ValueError('Video metadata exceeded size limit')
         return raw.decode('utf-8')
     try:
-        html = (fetch or public_watch)()
+        html = fetch() if fetch is not None else public_page('/watch?v=' + video_id + '&hl=en')
         for match in re.finditer(r'(?:var\s+)?ytInitialPlayerResponse\s*=\s*', html):
             try:
                 player, _ = json.JSONDecoder().raw_decode(html[match.end():])
@@ -193,6 +231,17 @@ def verified_video_seconds(video_id, fetch=None):
                 continue
     except (OSError, ValueError, TypeError, TimeoutError):
         pass
+    # Watch pages can require a bot sign-in while public search still carries
+    # independently verified ID/duration pairs. Injected watch-only tests never
+    # perform an unexpected network call; production uses at most two pages.
+    if search_fetch is not None or fetch is None:
+        try:
+            html = search_fetch() if search_fetch is not None else public_page('/results?search_query=' + video_id + '&hl=en')
+            seconds = _search_video_seconds(video_id, html)
+            if seconds is not None:
+                return min(seconds + VIDEO_BUFFER_SECONDS, COOLDOWN)
+        except (OSError, ValueError, TypeError, TimeoutError):
+            pass
     return None
 
 
