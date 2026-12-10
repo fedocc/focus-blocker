@@ -6,6 +6,7 @@ import hashlib
 import stat
 import ctypes
 import socket
+import uuid
 import math
 import os
 import pwd
@@ -653,11 +654,62 @@ def guard_browser_surfaces(recover_menus=False):
         record_event('embedded_blocked', 'YouTube во встроенном браузере 4K закрыт', ['4K Video Downloader+'])
 
 
-def _dia_snapshot_lines(url_filter):
-    # Read each window's two properties in bulk. Iterating live tab references
-    # sends several Apple Events per tab and can exceed the watchdog in a large
-    # session. Loop only over local lists, with IDs bracketing the URL read so
-    # a tab insertion/reorder cannot pair an address with the wrong close ID.
+def _dia_document_guard_enabled():
+    marker = BASE / 'dia-document-guard-required'
+    if os.geteuid() != 0 or not marker.exists():
+        return False
+    info = marker.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('Нарушены права проверки текущих страниц Dia.')
+    return True
+
+
+def _dia_document_report():
+    try:
+        value = check_native_previews(
+            Path('/Applications/Focus Dia Guard.app/Contents/MacOS/FocusDiaDocuments'),
+            BASE / 'dia-document-guard-identity.json')
+    except RuntimeError as error:
+        # AX can briefly refuse a busy window while Dia creates or switches a
+        # tab. Retry the whole snapshot; never reuse an old document result.
+        if any(reason in str(error) for reason in (
+                'Не удалось прочитать окна Dia', 'Проверка адресов Dia не завершена',
+                'Не удалось определить активную панель Dia')):
+            raise RuntimeError(str(error) + ' (-1728)') from error
+        raise
+    documents = value.get('documents')
+    if not isinstance(documents, list) or len(documents) > 8:
+        raise RuntimeError('Некорректная проверка текущих страниц Dia.')
+    result = {}
+    for item in documents:
+        if (not isinstance(item, dict) or set(item) != {'window', 'url'} or
+                not isinstance(item['window'], str) or not item['window'] or
+                item['window'] in result or not isinstance(item['url'], str) or
+                len(item['url']) > 2048 or any(ord(c) < 32 for c in item['url'])):
+            raise RuntimeError('Некорректный адрес текущей страницы Dia.')
+        result[item['window']] = item['url']
+    return result
+
+
+def _dia_native_url_lines(documents):
+    # Native window identity and the actual document URL are the authority.
+    # Dia's active-tab object can be invalid for a normal empty/new window.
+    rows = ['{' + ', '.join(json.dumps(value) for value in (window, url)) + '}'
+            for window, url in sorted(documents.items())]
+    return [
+        'on focusDiaDocumentMetadata(windowIdentifier)',
+        'repeat with entry in {' + ', '.join(rows) + '}',
+        'if item 1 of entry is windowIdentifier then return item 2 of entry',
+        'end repeat',
+        'return missing value',
+        'end focusDiaDocumentMetadata',
+    ]
+
+
+def _dia_snapshot_lines(url_filter, native=False):
+    # Dia's window.tabs omits pinned/favorite tabs. profile.tabs includes them,
+    # Pinned addresses can stay stale; native document records supplement them.
+    # Keep bulk reads: one Apple Event per tab exceeds the browser watchdog.
     return [
         'if application "Dia" is running then',
         'tell application "Dia"',
@@ -665,9 +717,15 @@ def _dia_snapshot_lines(url_filter):
         'set windowIds to get id of every window',
         'repeat with windowIdRef in windowIds',
         'set windowId to windowIdRef as text',
-        'set tabIds to get id of every tab of window id windowId',
-        'set tabUrls to get URL of every tab of window id windowId',
-        'set checkedTabIds to get id of every tab of window id windowId',
+        'set profileNames to get name of every profile of window id windowId',
+        'set profileTabIds to {}',
+        'repeat with profileIndex from 1 to count profileNames',
+        'set end of profileTabIds to (get id of every tab of profile profileIndex of window id windowId)',
+        'end repeat',
+        'repeat with profileIndex from 1 to count profileNames',
+        'set tabIds to item profileIndex of profileTabIds',
+        'set tabUrls to get URL of every tab of profile profileIndex of window id windowId',
+        'set checkedTabIds to get id of every tab of profile profileIndex of window id windowId',
         'if tabIds is not checkedTabIds or (count tabIds) is not (count tabUrls) then error "Dia tabs changed during inspection" number -1728',
         'set totalTabs to totalTabs + (count tabIds)',
         'repeat with tabIndex from 1 to count tabIds',
@@ -677,6 +735,24 @@ def _dia_snapshot_lines(url_filter):
         'set reportText to reportText & "T" & sep & "Dia" & sep & windowId & sep & tabId & sep & tabUrl & linefeed',
         'end if',
         'end repeat',
+        'end repeat',
+        'if profileNames is not (get name of every profile of window id windowId) then error "Dia profiles changed during inspection" number -1728',
+        'repeat with profileIndex from 1 to count profileNames',
+        'if (item profileIndex of profileTabIds) is not (get id of every tab of profile profileIndex of window id windowId) then error "Dia profile tabs changed during inspection" number -1728',
+        'end repeat',
+        *([
+        'set tabUrl to my focusDiaDocumentMetadata(windowId)',
+        # AX can expose fewer windows on the current macOS Space than Dia's
+        # scripting API. Keep the full scripted inventory for those windows;
+        # supplement it with every actual document the native helper reports.
+        'if tabUrl is not missing value then',
+        # Only YouTube surfaces use the supplementary native document record.
+        # Closing verifies the same native window and actual URL again.
+        'if tabUrl contains "youtube.com" or tabUrl contains "youtube-nocookie.com" or tabUrl contains "youtu.be" or tabUrl contains "google." then',
+        'set reportText to reportText & "D" & sep & "Dia" & sep & windowId & sep & "native-document" & sep & tabUrl & linefeed',
+        'end if',
+        'end if',
+        ] if native else []),
         'end repeat',
         'set checkedWindowIds to get id of every window',
         'if (count windowIds) is not (count checkedWindowIds) then error "Dia windows changed during inspection" number -1728',
@@ -701,7 +777,11 @@ def _browser_report(strict_unsupported=True, only_browser=None):
     running.intersection_update(BROWSERS)
     if not running:
         return []
-    lines = ['set reportText to ""', 'set sep to ASCII character 31']
+    dia_documents = None
+    if 'Dia' in running and _dia_document_guard_enabled():
+        dia_documents = _dia_document_report()
+    lines = _dia_native_url_lines(dia_documents) if dia_documents is not None else []
+    lines.extend(['set reportText to ""', 'set sep to ASCII character 31'])
     url_filter = 'if tabUrl contains "rutube.ru" or tabUrl contains "rutube.sport" or tabUrl contains "vkvideo.ru" or tabUrl contains "vkvideo.com" or tabUrl contains "vk.com" or tabUrl contains "vkontakte.ru" or tabUrl contains "mirabreakingbad.com" or tabUrl contains "plplayer.online" or tabUrl contains "kalarona.org" or tabUrl contains "tiktok" or tabUrl contains "musical.ly" or tabUrl contains "byteoversea.com" or tabUrl contains "ibytedtos.com" or tabUrl contains "ibyteimg.com" or tabUrl contains "youtube.com" or tabUrl contains "youtu.be" or tabUrl contains "youtube-nocookie.com" or tabUrl contains "instagram.com" or tabUrl contains "cdninstagram.com" or tabUrl contains "ig.me" or tabUrl contains "web.telegram.org" or tabUrl contains "t.me" or tabUrl contains "telegram.me" or tabUrl contains "google." or tabUrl contains "x.com" or tabUrl contains "twitter.com" or tabUrl contains "twimg.com" then'
     for name in sorted(running):
         quoted = json.dumps(name)
@@ -709,7 +789,7 @@ def _browser_report(strict_unsupported=True, only_browser=None):
         if name == 'Arc':
             guard_arc_previews()
         if name == 'Dia':
-            lines.extend(_dia_snapshot_lines(url_filter))
+            lines.extend(_dia_snapshot_lines(url_filter, native=dia_documents is not None))
             continue
         lines.extend([
             # Check outside `tell`: resolving a target inside a tell block can
@@ -744,10 +824,15 @@ def _browser_report(strict_unsupported=True, only_browser=None):
         if fields[0] == 'B' and len(fields) == 3 and fields[1] in running:
             browser = grouped.setdefault(fields[1], {'name': fields[1], 'kind': BROWSERS[fields[1]][1], 'tabs': []})
             browser['total_tabs'] = int(fields[2])
-        elif fields[0] == 'T' and len(fields) == 5 and fields[1] in running:
+        elif fields[0] in ('T', 'D') and len(fields) == 5 and fields[1] in running:
+            if fields[0] == 'D' and (fields[1] != 'Dia' or dia_documents is None):
+                raise RuntimeError('Unverified document observer output')
             if is_controlled_url(fields[4]):
                 browser = grouped.setdefault(fields[1], {'name': fields[1], 'kind': BROWSERS[fields[1]][1], 'tabs': []})
-                browser['tabs'].append({'window': fields[2], 'tab': fields[3], 'url': fields[4]})
+                tab = {'window': fields[2], 'tab': fields[3], 'url': fields[4]}
+                if fields[0] == 'D':
+                    tab['native_document'] = True
+                browser['tabs'].append(tab)
         else:
             raise RuntimeError('Invalid browser observer output')
     return list(grouped.values())
@@ -789,7 +874,36 @@ def browser_report(strict_unsupported=True, browsers=None, tolerate_errors=False
     report.errors = errors
     if errors and not tolerate_errors:
         raise BrowserObservationError(errors, report)
+    if os.geteuid() == 0:
+        # Latest state only, root-readable: useful when a browser's scripting
+        # address disagrees with the document that is actually visible.
+        atomic_json(BASE / 'dia-observer-latest.json', {
+            'checked_at': time.time(), 'running_browsers': sorted(running),
+            'errors': errors,
+            'dia': [dict(name=b['name'], total_tabs=b.get('total_tabs'),
+                         tabs=[t for t in b['tabs'] if is_youtube_url(t['url'])])
+                    for b in report if b['name'] == 'Dia']})
     return report
+
+
+def _close_dia_document(target):
+    documents = _dia_document_report()
+    if documents.get(target['window']) != target['url']:
+        raise RuntimeError('Tab changed before it could be closed')
+    nonce = str(uuid.uuid4())
+    request = dict(window=target['window'], url=target['url'], nonce=nonce, issued_at=time.time())
+    atomic_json(BASE / 'dia-document-close-request.json', request, mode=0o444)
+    result = check_native_previews(
+        Path('/Applications/Focus Dia Guard.app/Contents/MacOS/FocusDiaDocuments'),
+        BASE / 'dia-document-guard-identity.json', request=b'2')
+    if result.get('closed') is not True or result.get('nonce') != nonce:
+        raise RuntimeError('Dia did not confirm closing the observed document')
+    for attempt in range(5):
+        if _dia_document_report().get(target['window']) != target['url']:
+            return
+        if attempt < 4:
+            time.sleep(.05)
+    raise RuntimeError('Dia document remained open after closing')
 
 
 def _close_tabs(targets, *, require_unchanged=False):
@@ -803,6 +917,10 @@ def _close_tabs(targets, *, require_unchanged=False):
         quoted_name = json.dumps(target['application'])
         quoted_window = json.dumps(target['window'])
         quoted_tab = json.dumps(target['tab'])
+        native_document = target.get('native_document') is True and target['application'] == 'Dia'
+        if native_document:
+            _close_dia_document(target)
+            continue
         # Stable tab IDs identify the denied tab even if its URL changes
         # between observation and closing. Safari only exposes an index.
         check_url = target['kind'] == 'index' or require_unchanged
@@ -814,8 +932,9 @@ def _close_tabs(targets, *, require_unchanged=False):
             'tell application ' + quoted_name,
             'repeat with w in windows',
             'if ((id of w) as text) is ' + quoted_window + ' then',
+            *(['repeat with p in profiles of w'] if target['application'] == 'Dia' else []),
             'set tabIndex to 0',
-            'repeat with t in tabs of w',
+            'repeat with t in tabs of ' + ('p' if target['application'] == 'Dia' else 'w'),
             'set tabIndex to tabIndex + 1',
             'set tabId to ' + ('(id of t) as text' if target['kind'] == 'id' else 'tabIndex as text'),
             'if tabId is ' + quoted_tab + url_check + ' then',
@@ -824,6 +943,7 @@ def _close_tabs(targets, *, require_unchanged=False):
             'exit repeat',
             'end if',
             'end repeat',
+            *(['end repeat'] if target['application'] == 'Dia' else []),
             'end if',
             'end repeat',
             'end tell',
@@ -831,6 +951,8 @@ def _close_tabs(targets, *, require_unchanged=False):
         ])
         if require_unchanged:
             lines.append('if not targetClosed then error "Tab changed before it could be closed"')
+    if not lines:
+        return
     lines.append('return "OK"')
     if user_script('\n'.join(lines)).strip() != 'OK':
         raise RuntimeError('Browser did not confirm closing the forbidden tab')
@@ -934,14 +1056,17 @@ def refresh_tabs(targets):
             'tell application ' + quoted_name,
             'repeat with w in windows',
             'if ((id of w) as text) is ' + quoted_window + ' then',
+            *(['repeat with p in profiles of w'] if target['application'] == 'Dia' else []),
             'set tabIndex to 0',
-            'repeat with t in tabs of w',
+            'repeat with t in tabs of ' + ('p' if target['application'] == 'Dia' else 'w'),
             'set tabIndex to tabIndex + 1',
             'set tabId to ' + ('(id of t) as text' if target['kind'] == 'id' else 'tabIndex as text'),
             'if tabId is ' + quoted_tab + ' and ((URL of t) as text) is ' + quoted_url + ' then',
             'reload t' if target['application'] == 'Arc' else 'set URL of t to ' + quoted_url,
             'exit repeat',
-            'end if', 'end repeat', 'end if', 'end repeat', 'end tell', 'end if',
+            'end if', 'end repeat',
+            *(['end repeat'] if target['application'] == 'Dia' else []),
+            'end if', 'end repeat', 'end tell', 'end if',
         ])
     if not targets:
         return
