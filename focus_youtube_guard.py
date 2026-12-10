@@ -889,13 +889,23 @@ def browser_report(strict_unsupported=True, browsers=None, tolerate_errors=False
 def _close_dia_document(target):
     documents = _dia_document_report()
     if documents.get(target['window']) != target['url']:
-        raise RuntimeError('Tab changed before it could be closed')
+        # Every caller re-observes and validates the resulting page. An
+        # expired target must not turn a return to a lecture into an observer
+        # failure whose cleanup would close the lecture as well.
+        return
     nonce = str(uuid.uuid4())
     request = dict(window=target['window'], url=target['url'], nonce=nonce, issued_at=time.time())
     atomic_json(BASE / 'dia-document-close-request.json', request, mode=0o444)
-    result = check_native_previews(
-        Path('/Applications/Focus Dia Guard.app/Contents/MacOS/FocusDiaDocuments'),
-        BASE / 'dia-document-guard-identity.json', request=b'2')
+    try:
+        result = check_native_previews(
+            Path('/Applications/Focus Dia Guard.app/Contents/MacOS/FocusDiaDocuments'),
+            BASE / 'dia-document-guard-identity.json', request=b'2')
+    except RuntimeError:
+        # The native helper also verifies the URL immediately before acting.
+        # A navigation in that interval invalidates only this close request.
+        if _dia_document_report().get(target['window']) != target['url']:
+            return
+        raise
     if result.get('closed') is not True or result.get('nonce') != nonce:
         raise RuntimeError('Dia did not confirm closing the observed document')
     for attempt in range(5):

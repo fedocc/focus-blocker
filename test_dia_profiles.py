@@ -120,10 +120,24 @@ class DiaProfileTests(unittest.TestCase):
         with patch.object(guard, '_dia_document_report', return_value={target['window']: 'https://www.youtube.com/watch?v=bbbbbbbbbbb'}), \
                 patch.object(guard, 'atomic_json') as write, \
                 patch.object(guard, 'user_script') as script:
-            with self.assertRaisesRegex(RuntimeError, 'Tab changed'):
-                guard.close_tabs([target], require_unchanged=True)
+            guard.close_tabs([target], require_unchanged=True)
             script.assert_not_called()
             write.assert_not_called()
+
+    def test_native_close_race_rechecks_the_current_document_without_closing_it(self):
+        target = dict(self.target(), native_document=True)
+        changed = 'https://www.youtube.com/watch?v=bbbbbbbbbbb'
+        with patch.object(guard, '_dia_document_report', side_effect=[{target['window']: target['url']}, {target['window']: changed}]), \
+                patch.object(guard, 'atomic_json'), \
+                patch.object(guard, 'check_native_previews', side_effect=RuntimeError('Страница Dia изменилась перед закрытием')) as native:
+            guard.close_tabs([target])
+        native.assert_called_once()
+        # An unchanged denied page remains a failure; an AX error is not an allowance.
+        with patch.object(guard, '_dia_document_report', return_value={target['window']: target['url']}), \
+                patch.object(guard, 'atomic_json'), \
+                patch.object(guard, 'check_native_previews', side_effect=RuntimeError('cannot close')):
+            with self.assertRaisesRegex(RuntimeError, 'cannot close'):
+                guard.close_tabs([target])
 
     def test_native_close_must_acknowledge_the_exact_root_request(self):
         target = dict(self.target(), native_document=True)

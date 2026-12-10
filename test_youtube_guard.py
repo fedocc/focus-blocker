@@ -615,6 +615,22 @@ class RootIntegrationTests(unittest.TestCase):
         self.assertIsNone(helper.read_lease())
         self.force.assert_not_called()
 
+    def test_stale_native_denial_does_not_close_a_lecture_opened_before_close(self):
+        forbidden = self.tabs('https://youtu.be/' + OTHER, name='Dia')
+        forbidden[0]['tabs'][0]['native_document'] = True
+        window = forbidden[0]['tabs'][0]['window']
+        lecture = 'https://youtu.be/' + VIDEO
+        self.report.side_effect = [forbidden, forbidden, self.tabs(lecture, name='Dia'), []]
+        self.close.side_effect = lambda targets, **kwargs: guard._close_tabs(targets, **kwargs)
+        with patch.object(guard, '_dia_document_report', return_value={window: lecture}), \
+                patch.object(guard, 'user_script', return_value='OK') as script, \
+                patch.object(guard, 'check_native_previews') as native:
+            self.assertTrue(helper.guard_cycle())
+        script.assert_not_called()
+        native.assert_not_called()
+        self.force.assert_not_called()
+        self.assertIsNone(helper.read_lease())
+
     def test_denial_revokes_ordinary_and_keeps_lecture_policy(self):
         self.regular()
         before=self.tabs('https://youtu.be/'+VIDEO,'https://youtu.be/'+OTHER,'https://youtu.be/'+ANOTHER)
