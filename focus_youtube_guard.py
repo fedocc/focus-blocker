@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse, unquote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-from focus_service_policy import service_for_url, day_at
+from focus_service_policy import service_for_url, day_at, next_access_day
 import focus_series_policy as series
 import focus_gui_script as gui_script
 
@@ -133,7 +133,8 @@ def read_usage():
 
 def daily_slot_available(usage, key, now):
     last = usage.get(key)
-    return last is None or day_at(now) > day_at(float(last))
+    interval = 2 if key == 'last_regular_opened_at' else 1
+    return last is None or day_at(now) >= next_access_day(day_at(float(last)), interval)
 
 
 def standalone_video_ids(policy):
@@ -291,7 +292,8 @@ def make_scope(request, policy, usage, now, *, verified_seconds=None):
     if video_id in standalone_video_ids(policy):
         return study_scope(policy)
     if not daily_slot_available(usage, 'last_regular_opened_at', now):
-        raise RuntimeError('YouTube уже открывался сегодня; новое обычное видео доступно после полуночи по Москве.')
+        raise RuntimeError('YouTube: попытка открыть обычное видео доступна раз в два календарных дня. '
+                           'Следующая попытка — ' + next_access_day(day_at(float(usage['last_regular_opened_at'])), 2) + ' с 00:00 по Москве.')
     if int(usage.get('counts', {}).get(video_id, 0)) >= 2:
         raise RuntimeError('Эта ссылка уже использована 2 раза. Повторный доступ закрыт.')
     # Refuse before reserving the daily slot rather than silently replacing an

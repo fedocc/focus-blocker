@@ -61,6 +61,7 @@ X_URL = "https://x.com/"
 TIKTOK_URL = "https://www.tiktok.com/"
 SHORT_SOCIAL_SECONDS = {"instagram": 120, "x": 120, "tiktok": 300}
 DAILY_TIMEZONE = ZoneInfo("Europe/Moscow")
+RESTRICTED_ATTEMPT_DAYS = {"youtube": 2, "instagram": 2}
 SHORT_SOCIAL_HOMES = {"instagram": INSTAGRAM_URL, "x": X_URL, "tiktok": TIKTOK_URL}
 CONTENT_LIMITS = {"youtube": 2}
 HELPER_PATH = Path("/Library/PrivilegedHelperTools/focus-open/focus-helper")
@@ -650,6 +651,12 @@ def require_service_slot(state: dict[str, Any], target: str, root_status: dict[s
             raise FocusOpenError(f'Пять минут на {pages} YouTube уже использованы. Следующий доступ — после полуночи по Москве.')
     elif target in available:
         if not available[target]:
+            if target in RESTRICTED_ATTEMPT_DAYS:
+                last = parse_iso_datetime(state.get('services', {}).get(target, {}).get('last_opened_at'))
+                stamp = status.get('usage', {}).get('last_regular_opened_at') if target == 'youtube' else None
+                if stamp is not None:
+                    last = dt.datetime.fromtimestamp(float(stamp), DAILY_TIMEZONE)
+                raise FocusOpenError(attempt_blocked_message(target, last))
             raise FocusOpenError(SERVICES[target].display_name + ' уже открывался сегодня. Следующий доступ — после полуночи по Москве.')
     else:
         ensure_cooldown_allows(state, target, now_local())
@@ -931,8 +938,20 @@ def wait_for_allowed_browser_url(service_key: str, expected_url: str, browser_ap
     raise FocusOpenError(f"{browser_app} не открыл нужную ссылку за {timeout_seconds} сек. Последний URL: {last_url or 'unknown'}")
 
 
+def attempt_blocked_message(service_key: str, last: dt.datetime | None = None) -> str:
+    message = SERVICES[service_key].display_name + " — одна попытка раз в два календарных дня по Москве."
+    if last is not None:
+        day = last.astimezone(DAILY_TIMEZONE).date() + dt.timedelta(days=RESTRICTED_ATTEMPT_DAYS[service_key])
+        message += f" Следующая попытка — {day.isoformat()} с 00:00."
+    return message
+
+
 def ensure_cooldown_allows(state: dict[str, Any], service_key: str, current_time: dt.datetime) -> None:
-    if service_used_today(state, service_key, current_time):
+    last = parse_iso_datetime(state.get("services", {}).get(service_key, {}).get("last_opened_at"))
+    interval = RESTRICTED_ATTEMPT_DAYS.get(service_key, 1)
+    if last is not None and current_time.astimezone(DAILY_TIMEZONE).date() < last.astimezone(DAILY_TIMEZONE).date() + dt.timedelta(days=interval):
+        if service_key in RESTRICTED_ATTEMPT_DAYS:
+            raise FocusOpenError(attempt_blocked_message(service_key, last))
         raise FocusOpenError(SERVICES[service_key].display_name + " уже открывался сегодня. Следующее открытие — после полуночи по Москве.")
 
 
@@ -1154,7 +1173,11 @@ def run_service(
                                   "ends_at": (current_time + dt.timedelta(seconds=seconds)).isoformat()}
         save_state(state)
         open_url(homepage, browser_app)
-        print(SERVICES[service_key].display_name + f" открыт на {format_duration(seconds)}. Следующий доступ — после полуночи по Москве.")
+        if service_key == 'instagram':
+            next_day = current_time.astimezone(DAILY_TIMEZONE).date() + dt.timedelta(days=2)
+            print(f"Instagram открыт на {format_duration(seconds)}. Следующая попытка — {next_day.isoformat()} с 00:00 по Москве.")
+        else:
+            print(SERVICES[service_key].display_name + f" открыт на {format_duration(seconds)}. Следующий доступ — после полуночи по Москве.")
     return 0
 
 

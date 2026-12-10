@@ -42,6 +42,10 @@ def day_at(now):
     return dt.datetime.fromtimestamp(now, TIMEZONE).date().isoformat()
 
 
+def next_access_day(last_day, days=1):
+    return (dt.date.fromisoformat(last_day) + dt.timedelta(days=days)).isoformat()
+
+
 def validate(service, seconds, usage, now):
     if service not in DURATIONS or isinstance(seconds, bool) or not isinstance(seconds, int) or seconds != DURATIONS[service]:
         raise ValueError('Защищённый лимит: Instagram и X 2 минуты, Telegram 7 минут, TikTok 5 минут.')
@@ -49,7 +53,11 @@ def validate(service, seconds, usage, now):
     last_day = previous.get('last_day')
     if not last_day and previous.get('last_started_at') is not None:
         last_day = day_at(float(previous['last_started_at']))
-    if last_day and day_at(now) <= last_day:
+    interval = 2 if service == 'instagram' else 1
+    if last_day and day_at(now) < next_access_day(last_day, interval):
+        if interval == 2:
+            raise RuntimeError('Instagram: попытка доступна раз в два календарных дня. '
+                               'Следующая попытка — ' + next_access_day(last_day, interval) + ' с 00:00 по Москве.')
         raise RuntimeError(SERVICE_NAMES[service] + ' уже открывался сегодня; повторный доступ после полуночи по Москве.')
 
 

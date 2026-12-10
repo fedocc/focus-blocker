@@ -114,13 +114,15 @@ class FocusOpenPureFunctionTests(unittest.TestCase):
         self.assertEqual(focus_open.cooldown_remaining(last, now, 7200), 100)
         self.assertEqual(focus_open.cooldown_remaining(last, now, 7000), 0)
 
-    def test_youtube_next_session_waits_until_moscow_midnight(self):
+    def test_youtube_next_session_skips_the_next_day_until_moscow_midnight(self):
         zone=focus_open.DAILY_TIMEZONE
         opened=dt.datetime(2026,10,13,0,4,tzinfo=zone)
         state={"services":{"youtube":{"last_opened_at":opened.isoformat()}}}
         with self.assertRaises(focus_open.FocusOpenError):
             focus_open.ensure_cooldown_allows(state,"youtube",dt.datetime(2026,10,13,23,59,tzinfo=zone))
-        focus_open.ensure_cooldown_allows(state,"youtube",dt.datetime(2026,10,14,0,0,tzinfo=zone))
+        with self.assertRaises(focus_open.FocusOpenError):
+            focus_open.ensure_cooldown_allows(state,"youtube",dt.datetime(2026,10,14,0,0,tzinfo=zone))
+        focus_open.ensure_cooldown_allows(state,"youtube",dt.datetime(2026,10,15,0,0,tzinfo=zone))
 
     def test_youtube_buffer_is_two_minutes(self):
         self.assertEqual(focus_open.YOUTUBE_BUFFER_SECONDS, 2 * 60)

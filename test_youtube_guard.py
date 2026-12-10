@@ -208,15 +208,19 @@ class TemporaryFullYouTubeTests(unittest.TestCase):
 
 
 class DailyPolicyTests(unittest.TestCase):
-    def test_all_social_services_use_one_moscow_day_and_exact_durations(self):
+    def test_social_intervals_keep_exact_durations_and_other_services_daily(self):
         import datetime as dt
         last=dt.datetime(2026,10,13,0,4,tzinfo=socials.TIMEZONE).timestamp()
         later=dt.datetime(2026,10,13,23,59,tzinfo=socials.TIMEZONE).timestamp()
         tomorrow=dt.datetime(2026,10,14,0,0,tzinfo=socials.TIMEZONE).timestamp()
         for service,seconds in (('instagram',120),('x',120),('telegram',420),('tiktok',300)):
             usage=socials.reserve(service,{'schema_version':1,'services':{}},last)
-            with self.assertRaisesRegex(RuntimeError,'сегодня'):socials.validate(service,seconds,usage,later)
-            socials.validate(service,seconds,usage,tomorrow)
+            with self.assertRaises(RuntimeError):socials.validate(service,seconds,usage,later)
+            if service == 'instagram':
+                with self.assertRaises(RuntimeError):socials.validate(service,seconds,usage,tomorrow)
+                socials.validate(service,seconds,usage,tomorrow + 86400)
+            else:
+                socials.validate(service,seconds,usage,tomorrow)
             with self.assertRaises(ValueError):socials.validate(service,seconds+1,usage,tomorrow)
             with self.assertRaises(ValueError):socials.validate(service,21600,usage,tomorrow)
 
@@ -225,14 +229,15 @@ class DailyPolicyTests(unittest.TestCase):
         socials.validate('x',120,usage,time.time())
         socials.validate('telegram',420,usage,time.time())
 
-    def test_regular_youtube_uses_day_instead_of_rolling_six_hour_cooldown(self):
+    def test_regular_youtube_skips_the_next_moscow_calendar_day(self):
         import datetime as dt
         last=dt.datetime(2026,10,13,0,4,tzinfo=socials.TIMEZONE).timestamp()
         same_day=dt.datetime(2026,10,13,20,0,tzinfo=socials.TIMEZONE).timestamp()
         tomorrow=dt.datetime(2026,10,14,0,0,tzinfo=socials.TIMEZONE).timestamp()
         usage={'last_regular_opened_at':last,'counts':{}}
-        with self.assertRaisesRegex(RuntimeError,'сегодня'):guard.make_scope({'video_id':OTHER},POLICY,usage,same_day)
-        self.assertEqual(guard.make_scope({'video_id':OTHER},POLICY,usage,tomorrow, verified_seconds=720)['allowed_ids'],[OTHER])
+        with self.assertRaises(RuntimeError):guard.make_scope({'video_id':OTHER},POLICY,usage,same_day)
+        with self.assertRaises(RuntimeError):guard.make_scope({'video_id':OTHER},POLICY,usage,tomorrow, verified_seconds=720)
+        self.assertEqual(guard.make_scope({'video_id':OTHER},POLICY,usage,tomorrow + 86400, verified_seconds=720)['allowed_ids'],[OTHER])
 
     def test_late_evening_session_can_open_again_after_calendar_day_changes(self):
         import datetime as dt
@@ -240,7 +245,11 @@ class DailyPolicyTests(unittest.TestCase):
         next_day=last+60
         for name,seconds in socials.DURATIONS.items():
             usage=socials.reserve(name,{'schema_version':1,'services':{}},last)
-            socials.validate(name,seconds,usage,next_day)
+            if name == 'instagram':
+                with self.assertRaises(RuntimeError):socials.validate(name,seconds,usage,next_day)
+                socials.validate(name,seconds,usage,next_day + 86400)
+            else:
+                socials.validate(name,seconds,usage,next_day)
 
     def test_existing_instagram_record_is_not_reset_when_switching_to_daily(self):
         now=time.time()
@@ -696,7 +705,7 @@ class RootIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):helper.lease('instagram',21600)
         helper.lease('instagram',120)
         helper.restore()
-        with self.assertRaisesRegex(RuntimeError,'Instagram уже открывался'):helper.lease('instagram',120)
+        with self.assertRaisesRegex(RuntimeError,'Instagram.*раз в два'):helper.lease('instagram',120)
 
     def test_instagram_expiry_closes_cached_page_and_keeps_lecture_and_other_browser(self):
         helper.lease('instagram',120)
@@ -1336,7 +1345,7 @@ class ClientIntegrationTests(unittest.TestCase):
         status = {'lease': lease, 'daily_available': {'youtube': False, 'youtube_feed': False}}
         before = {'services': {}, 'history': []}
         with patch.object(client, 'helper_json') as rpc, patch.object(client, 'confirm') as confirm:
-            with self.assertRaisesRegex(client.FocusOpenError, 'после полуночи'):
+            with self.assertRaisesRegex(client.FocusOpenError, 'раз в два'):
                 client.require_service_slot(before, 'youtube', status)
             confirm.assert_not_called()
             rpc.assert_not_called()
