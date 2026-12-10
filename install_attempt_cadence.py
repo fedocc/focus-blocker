@@ -23,7 +23,7 @@ FUNCTIONS = {
     'focus_youtube_guard.py': {'daily_slot_available', 'make_scope'},
     'focus_service_policy.py': {'next_access_day', 'validate'},
     'focus_open.py': {'attempt_blocked_message', 'require_service_slot',
-                      'ensure_cooldown_allows', 'run_service'},
+                      'ensure_cooldown_allows', 'run_service', 'print_status'},
 }
 
 

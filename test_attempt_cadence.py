@@ -1,5 +1,7 @@
 """Calendar boundaries preserve existing reservations and independent quotas."""
 import copy
+import contextlib
+import io
 import datetime as dt
 import unittest
 from unittest.mock import patch
@@ -74,3 +76,19 @@ class AttemptCadenceTests(unittest.TestCase):
                     client.ensure_cooldown_allows(state, service, now)
             else:
                 client.ensure_cooldown_allows(state, service, now)
+
+    def test_status_uses_protected_cadence_even_with_an_empty_client_state(self):
+        output = io.StringIO()
+        protected = {'daily_available': {'youtube': False, 'instagram': False},
+                     'usage': {'last_regular_opened_at': self.moment('2026-12-10', 23, 59).timestamp()}}
+        with patch.object(client, 'load_state', return_value={'services': {}}), \
+                patch.object(client, 'helper_json', return_value=protected), \
+                patch.object(client, 'service_block_status', return_value='blocked'), \
+                contextlib.redirect_stdout(output):
+            client.print_status()
+        lines = output.getvalue().splitlines()
+        for name in ('YouTube', 'Instagram'):
+            line = next(line for line in lines if line.startswith(name + ':'))
+            self.assertIn('раз в два', line)
+            self.assertNotIn('доступен сегодня', line)
+        self.assertIn('2026-12-12', output.getvalue())

@@ -1206,12 +1206,27 @@ def print_status() -> int:
     if active and active.get("service") in SERVICES and service_block_status(active["service"]) != "temporarily unlocked":
         active = None
     print(f"Active unlock: {active if active else 'none'}")
+    try:
+        protected = helper_json('youtube-status')
+    except FocusOpenError:
+        protected = {}
     for key, config in SERVICES.items():
         service = service_state(state, key)
         last = parse_iso_datetime(service.get("last_opened_at"))
         cooldown = int(service.get("cooldown_seconds", config.cooldown_seconds))
         remaining = cooldown_remaining(last, current_time, cooldown)
         availability = "уже использован сегодня" if service_used_today(state, key, current_time) else "доступен сегодня"
+        if key in RESTRICTED_ATTEMPT_DAYS:
+            allowed = protected.get('daily_available', {}).get(key)
+            if allowed is True:
+                availability = "попытка доступна"
+            elif allowed is False:
+                stamp = protected.get('usage', {}).get('last_regular_opened_at') if key == 'youtube' else None
+                if stamp is not None:
+                    last = dt.datetime.fromtimestamp(float(stamp), DAILY_TIMEZONE)
+                availability = attempt_blocked_message(key, last)
+            else:
+                availability = "системный статус попытки не подтверждён"
         print(f"{config.display_name}: {availability}; hosts: {service_block_status(key)}")
     for key, config in PERMANENT_BLOCKS.items():
         print(f"{config.display_name}: permanently blocked; hosts: {service_block_status(key)}")
